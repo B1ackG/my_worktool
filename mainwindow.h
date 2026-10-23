@@ -712,7 +712,6 @@ private:
     void commitThenContinueScpTransfer(const QString &commitMsg);
     void continueScpSearchAndTransfer();
     QString scpDeployBackupRoot(const QString &repoDir) const;
-    QStringList listScpDeployBackupStamps(const QString &repoDir) const;
     void pruneScpDeployBackups(const QString &backupRoot, int maxKeep = 5);
     void backupRemoteDeployFileThenContinue(const QString &repoDir, const QString &targetIp,
                                             const QString &password, const QString &fileName,

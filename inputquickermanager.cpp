@@ -434,20 +434,12 @@ void InputQuickerManager::ensureRequiredPointerProfileBindings()
     for (const QuickerBinding &def : defaults) {
         bool found = false;
         for (int i = 0; i < bindingsValue.size(); ++i) {
-            if (bindingsValue.at(i).id != def.id) {
-                continue;
+            if (bindingsValue.at(i).id == def.id) {
+                found = true;
+                break;
             }
-            found = true;
-            if (bindingsValue.at(i).trigger != def.trigger
-                || bindingsValue.at(i).action != def.action
-                || bindingsValue.at(i).name != def.name) {
-                bindingsValue[i].trigger = def.trigger;
-                bindingsValue[i].action = def.action;
-                bindingsValue[i].name = def.name;
-                changed = true;
-            }
-            break;
         }
+        // Only insert missing factory IDs; keep user-edited name/trigger/action.
         if (!found && !isTriggerUsed(def.trigger)) {
             bindingsValue.append(def);
             changed = true;

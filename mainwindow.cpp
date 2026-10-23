@@ -72,6 +72,7 @@
 #include <QRadioButton>
 #include <QButtonGroup>
 #include <functional>
+#include <algorithm>
 #include <cmath>
 #include <QPainter>
 #include <QPainterPath>
@@ -1440,7 +1441,9 @@ void MainWindow::createWidgets()
 #endif
     btnScpUseBackup = new QPushButton(QStringLiteral("使用备份"));
     btnScpUseBackup->setStyleSheet("background-color: #e8f5e9; font-weight: bold;");
-    btnScpUseBackup->setToolTip(QStringLiteral("从本机工程「备份」目录选择一份时间戳，回传到设备"));
+    btnScpUseBackup->setToolTip(
+        QStringLiteral("从本机工程「备份」目录选择一份回传到设备，或收藏并重命名。"
+                       "已收藏的备份不会被自动删除。"));
 
     btnRebootTarget = new QPushButton("重启目标");
     btnRebootTarget->setStyleSheet("background-color: #ffccbc; font-weight: bold; color: #d84315;");
@@ -10526,27 +10529,260 @@ void MainWindow::continueScpSearchAndTransfer()
         });
 }
 
+namespace {
+
+const QString kBackupMetaFileName = QStringLiteral(".backup-meta");
+
+struct ScpBackupEntry {
+    QString name;
+    QString path;
+    QString createdKey;
+    bool pinned = false;
+};
+
+struct BackupMeta {
+    QString created;
+    bool pinned = false;
+};
+
+bool isBackupStampName(const QString &name)
+{
+    static const QRegularExpression re(QStringLiteral("^\\d{8}_\\d{6}$"));
+    return re.match(name).hasMatch();
+}
+
+BackupMeta readBackupMeta(const QString &dirPath)
+{
+    BackupMeta meta;
+    QFile file(QDir(dirPath).filePath(kBackupMetaFileName));
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return meta;
+    }
+    const QStringList lines =
+        QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    for (const QString &line : lines) {
+        const int eq = line.indexOf(QLatin1Char('='));
+        if (eq <= 0) {
+            continue;
+        }
+        const QString key = line.left(eq).trimmed();
+        const QString value = line.mid(eq + 1).trimmed();
+        if (key == QLatin1String("created")) {
+            meta.created = value;
+        } else if (key == QLatin1String("pinned")) {
+            meta.pinned = (value == QLatin1String("1"));
+        }
+    }
+    return meta;
+}
+
+bool writeBackupMeta(const QString &dirPath, const QString &created, bool pinned)
+{
+    QFile file(QDir(dirPath).filePath(kBackupMetaFileName));
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+        return false;
+    }
+    QByteArray body;
+    if (!created.isEmpty()) {
+        body += QStringLiteral("created=%1\n").arg(created).toUtf8();
+    }
+    body += QStringLiteral("pinned=%1\n").arg(pinned ? QStringLiteral("1") : QStringLiteral("0")).toUtf8();
+    return file.write(body) == body.size();
+}
+
+void clearBackupMetaIfRedundant(const QString &dirPath, const QString &dirName, const QString &created,
+                                bool pinned)
+{
+    if (pinned || created != dirName) {
+        return;
+    }
+    QFile::remove(QDir(dirPath).filePath(kBackupMetaFileName));
+}
+
+QString backupCreatedKey(const QString &dirPath, const QString &dirName, const QFileInfo &info)
+{
+    const BackupMeta meta = readBackupMeta(dirPath);
+    if (isBackupStampName(meta.created)) {
+        return meta.created;
+    }
+    if (isBackupStampName(dirName)) {
+        return dirName;
+    }
+    return info.lastModified().toString(QStringLiteral("yyyyMMdd_HHmmss"));
+}
+
+QString rememberCreatedKey(const QString &dirPath, const QString &dirName)
+{
+    const BackupMeta meta = readBackupMeta(dirPath);
+    if (isBackupStampName(meta.created)) {
+        return meta.created;
+    }
+    if (isBackupStampName(dirName)) {
+        return dirName;
+    }
+    const QFileInfo info(dirPath);
+    if (info.exists()) {
+        return info.lastModified().toString(QStringLiteral("yyyyMMdd_HHmmss"));
+    }
+    return QString();
+}
+
+bool backupDirNameAllowed(const QString &name, QString *reason)
+{
+    if (name.isEmpty()) {
+        if (reason) {
+            *reason = QStringLiteral("名称不能为空。");
+        }
+        return false;
+    }
+    if (name.size() > 80) {
+        if (reason) {
+            *reason = QStringLiteral("名称过长（最多 80 个字符）。");
+        }
+        return false;
+    }
+    if (name == QLatin1String(".") || name == QLatin1String("..") || name.startsWith(QLatin1Char('.'))) {
+        if (reason) {
+            *reason = QStringLiteral("名称不能以点开头。");
+        }
+        return false;
+    }
+    if (name.endsWith(QLatin1Char('.')) || name.endsWith(QLatin1Char(' '))) {
+        if (reason) {
+            *reason = QStringLiteral("名称不能以空格或点结尾。");
+        }
+        return false;
+    }
+    static const QRegularExpression bad(QStringLiteral("[<>:\"/\\\\|?*\\x00-\\x1f]"));
+    if (bad.match(name).hasMatch()) {
+        if (reason) {
+            *reason = QStringLiteral("名称不能包含 \\ / : * ? \" < > | 等字符。");
+        }
+        return false;
+    }
+    return true;
+}
+
+QList<ScpBackupEntry> loadScpBackupEntries(const QString &backupRoot)
+{
+    QList<ScpBackupEntry> entries;
+    QDir root(backupRoot);
+    if (!root.exists()) {
+        return entries;
+    }
+
+    const QFileInfoList dirs = root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+    entries.reserve(dirs.size());
+    for (const QFileInfo &info : dirs) {
+        ScpBackupEntry entry;
+        entry.name = info.fileName();
+        entry.path = info.absoluteFilePath();
+        const BackupMeta meta = readBackupMeta(entry.path);
+        entry.pinned = meta.pinned;
+        entry.createdKey = backupCreatedKey(entry.path, entry.name, info);
+        entries.append(entry);
+    }
+
+    std::sort(entries.begin(), entries.end(), [](const ScpBackupEntry &a, const ScpBackupEntry &b) {
+        if (a.pinned != b.pinned) {
+            return a.pinned && !b.pinned;
+        }
+        if (a.createdKey != b.createdKey) {
+            return a.createdKey > b.createdKey;
+        }
+        return a.name < b.name;
+    });
+    return entries;
+}
+
+QString scpBackupListLabel(const ScpBackupEntry &entry)
+{
+    QString label = entry.pinned ? QStringLiteral("★ %1").arg(entry.name) : entry.name;
+    if (entry.pinned && entry.createdKey != entry.name && isBackupStampName(entry.createdKey)) {
+        const QString pretty = QStringLiteral("%1-%2-%3 %4:%5:%6")
+                                   .arg(entry.createdKey.mid(0, 4), entry.createdKey.mid(4, 2),
+                                        entry.createdKey.mid(6, 2), entry.createdKey.mid(9, 2),
+                                        entry.createdKey.mid(11, 2), entry.createdKey.mid(13, 2));
+        label += QStringLiteral("    %1").arg(pretty);
+    }
+    return label;
+}
+
+bool saveBackupPinState(const QString &dirPath, const QString &dirName, bool pinned, QString *errorOut)
+{
+    const QString created = rememberCreatedKey(dirPath, dirName);
+    if (!pinned && created == dirName) {
+        QFile::remove(QDir(dirPath).filePath(kBackupMetaFileName));
+        return true;
+    }
+    if (!writeBackupMeta(dirPath, created, pinned)) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("无法写入收藏标记。");
+        }
+        return false;
+    }
+    clearBackupMetaIfRedundant(dirPath, dirName, created, pinned);
+    return true;
+}
+
+bool renameScpBackupDir(const QString &backupRoot, const QString &oldName, const QString &newName,
+                        bool pinned, QString *errorOut)
+{
+    QString reason;
+    if (!backupDirNameAllowed(newName, &reason)) {
+        if (errorOut) {
+            *errorOut = reason;
+        }
+        return false;
+    }
+
+    QDir root(backupRoot);
+    const QString oldPath = root.filePath(oldName);
+    if (!QDir(oldPath).exists()) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("备份目录不存在。");
+        }
+        return false;
+    }
+
+    if (oldName == newName) {
+        return saveBackupPinState(oldPath, oldName, pinned, errorOut);
+    }
+    if (root.exists(newName)) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("已有同名备份。");
+        }
+        return false;
+    }
+
+    const BackupMeta previous = readBackupMeta(oldPath);
+    const QString created = rememberCreatedKey(oldPath, oldName);
+    if (!writeBackupMeta(oldPath, created, pinned)) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("无法保存备份信息。");
+        }
+        return false;
+    }
+    if (!root.rename(oldName, newName)) {
+        if (!previous.pinned && previous.created.isEmpty()) {
+            QFile::remove(QDir(oldPath).filePath(kBackupMetaFileName));
+        } else {
+            writeBackupMeta(oldPath, previous.created, previous.pinned);
+        }
+        if (errorOut) {
+            *errorOut = QStringLiteral("重命名失败。");
+        }
+        return false;
+    }
+    clearBackupMetaIfRedundant(root.filePath(newName), newName, created, pinned);
+    return true;
+}
+
+} // namespace
+
 QString MainWindow::scpDeployBackupRoot(const QString &repoDir) const
 {
     return QDir(repoDir).absoluteFilePath(QStringLiteral("备份"));
-}
-
-QStringList MainWindow::listScpDeployBackupStamps(const QString &repoDir) const
-{
-    QStringList stamps;
-    const QString rootPath = scpDeployBackupRoot(repoDir);
-    QDir root(rootPath);
-    if (!root.exists()) {
-        return stamps;
-    }
-
-    const QFileInfoList dirs =
-        root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name | QDir::Reversed);
-    stamps.reserve(dirs.size());
-    for (const QFileInfo &info : dirs) {
-        stamps << info.fileName();
-    }
-    return stamps;
 }
 
 void MainWindow::onScpUseBackupClicked()
@@ -10557,33 +10793,167 @@ void MainWindow::onScpUseBackupClicked()
         return;
     }
 
-    const QString targetIp = cmbScpTargetIp ? cmbScpTargetIp->currentText().trimmed() : QString();
-    if (targetIp.isEmpty()) {
-        txtGitLog->append(QStringLiteral("错误: 请输入目标设备地址"));
-        return;
-    }
-
-    const QString password = txtScpPassword ? txtScpPassword->text() : QString();
-    saveScpTargetHistory();
-
-    const QStringList stamps = listScpDeployBackupStamps(dir);
-    if (stamps.isEmpty()) {
-        const QString msg = QStringLiteral("本机工程「备份」目录中没有可用的时间戳备份。");
+    const QString backupRoot = scpDeployBackupRoot(dir);
+    if (loadScpBackupEntries(backupRoot).isEmpty()) {
+        const QString msg = QStringLiteral("本机工程「备份」目录中没有可用的备份。");
         txtGitLog->append(QStringLiteral("<font color='orange'>[备份] %1</font>").arg(msg));
         QMessageBox::information(this, QStringLiteral("使用备份"), msg);
         return;
     }
 
-    bool ok = false;
-    const QString stamp = QInputDialog::getItem(
-        this, QStringLiteral("使用备份"),
-        QStringLiteral("选择要回传到设备的备份时间戳："), stamps, 0, false, &ok);
-    if (!ok || stamp.trimmed().isEmpty()) {
-        txtGitLog->append(QStringLiteral("<font color='gray'>[备份] 已取消使用备份。</font>"));
+    QDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("使用备份"));
+    dlg.resize(560, 380);
+    auto *layout = new QVBoxLayout(&dlg);
+    layout->addWidget(new QLabel(
+        QStringLiteral("带 ★ 的备份已收藏，自动清理时会跳过。未收藏的备份在每次新备份后只保留最近 5 份。"),
+        &dlg));
+    auto *list = new QListWidget(&dlg);
+    auto reload = [&]() {
+        const QString keep = list->currentItem()
+                                 ? list->currentItem()->data(Qt::UserRole).toString()
+                                 : QString();
+        list->clear();
+        const QList<ScpBackupEntry> rows = loadScpBackupEntries(backupRoot);
+        int selectRow = 0;
+        for (int i = 0; i < rows.size(); ++i) {
+            auto *item = new QListWidgetItem(scpBackupListLabel(rows.at(i)), list);
+            item->setData(Qt::UserRole, rows.at(i).name);
+            item->setData(Qt::UserRole + 1, rows.at(i).pinned);
+            if (rows.at(i).name == keep) {
+                selectRow = i;
+            }
+        }
+        if (list->count() > 0) {
+            list->setCurrentRow(selectRow);
+        }
+    };
+    reload();
+    layout->addWidget(list, 1);
+
+    auto *btnRow = new QHBoxLayout();
+    auto *btnUse = new QPushButton(QStringLiteral("回传到设备"), &dlg);
+    auto *btnPin = new QPushButton(QStringLiteral("收藏并重命名"), &dlg);
+    auto *btnUnpin = new QPushButton(QStringLiteral("取消收藏"), &dlg);
+    auto *btnClose = new QPushButton(QStringLiteral("关闭"), &dlg);
+    btnUse->setStyleSheet(QStringLiteral("background-color: #e8f5e9; font-weight: bold;"));
+    btnPin->setStyleSheet(QStringLiteral("background-color: #fff8e1; font-weight: bold;"));
+    btnRow->addWidget(btnUse);
+    btnRow->addWidget(btnPin);
+    btnRow->addWidget(btnUnpin);
+    btnRow->addStretch();
+    btnRow->addWidget(btnClose);
+    layout->addLayout(btnRow);
+
+    auto syncButtons = [&]() {
+        const QListWidgetItem *cur = list->currentItem();
+        const bool pinned = cur && cur->data(Qt::UserRole + 1).toBool();
+        btnUse->setEnabled(cur != nullptr);
+        btnPin->setEnabled(cur != nullptr);
+        btnPin->setText(pinned ? QStringLiteral("重命名") : QStringLiteral("收藏并重命名"));
+        btnUnpin->setEnabled(pinned);
+    };
+    connect(list, &QListWidget::currentItemChanged, &dlg,
+            [&](QListWidgetItem *, QListWidgetItem *) { syncButtons(); });
+    syncButtons();
+
+    QString chosenName;
+    bool managed = false;
+    const auto chooseForUpload = [&]() {
+        if (!list->currentItem()) {
+            return;
+        }
+        const QString targetIp = cmbScpTargetIp ? cmbScpTargetIp->currentText().trimmed() : QString();
+        if (targetIp.isEmpty()) {
+            QMessageBox::warning(&dlg, QStringLiteral("使用备份"), QStringLiteral("请先填写目标设备地址。"));
+            return;
+        }
+        chosenName = list->currentItem()->data(Qt::UserRole).toString();
+        dlg.accept();
+    };
+    connect(btnUse, &QPushButton::clicked, &dlg, chooseForUpload);
+    connect(list, &QListWidget::itemDoubleClicked, &dlg, [&](QListWidgetItem *) { chooseForUpload(); });
+    connect(btnClose, &QPushButton::clicked, &dlg, &QDialog::reject);
+
+    connect(btnPin, &QPushButton::clicked, &dlg, [&]() {
+        QListWidgetItem *cur = list->currentItem();
+        if (!cur) {
+            return;
+        }
+        const QString oldName = cur->data(Qt::UserRole).toString();
+        const bool alreadyPinned = cur->data(Qt::UserRole + 1).toBool();
+        bool ok = false;
+        const QString entered = QInputDialog::getText(
+            &dlg, alreadyPinned ? QStringLiteral("重命名备份") : QStringLiteral("收藏并重命名"),
+            alreadyPinned ? QStringLiteral("新的备份名称：")
+                          : QStringLiteral("给这份备份起个名字。确认后会收藏，之后不会被自动删除："),
+            QLineEdit::Normal, oldName, &ok);
+        if (!ok) {
+            return;
+        }
+        const QString newName = entered.trimmed();
+        if (alreadyPinned && newName == oldName) {
+            return;
+        }
+        QString error;
+        if (!renameScpBackupDir(backupRoot, oldName, newName, true, &error)) {
+            QMessageBox::warning(&dlg, QStringLiteral("收藏备份"), error);
+            return;
+        }
+        managed = true;
+        if (newName == oldName) {
+            txtGitLog->append(
+                QStringLiteral("<font color='green'>[备份] 已收藏: %1（不会被自动删除）</font>").arg(newName));
+        } else {
+            txtGitLog->append(
+                QStringLiteral("<font color='green'>[备份] 已收藏并重命名: %1 → %2</font>")
+                    .arg(oldName, newName));
+        }
+        reload();
+        for (int i = 0; i < list->count(); ++i) {
+            if (list->item(i)->data(Qt::UserRole).toString() == newName) {
+                list->setCurrentRow(i);
+                break;
+            }
+        }
+    });
+
+    connect(btnUnpin, &QPushButton::clicked, &dlg, [&]() {
+        QListWidgetItem *cur = list->currentItem();
+        if (!cur || !cur->data(Qt::UserRole + 1).toBool()) {
+            return;
+        }
+        const QString name = cur->data(Qt::UserRole).toString();
+        const auto answer = QMessageBox::question(
+            &dlg, QStringLiteral("取消收藏"),
+            QStringLiteral("取消收藏后，「%1」会重新参与自动清理（未收藏的只保留最近 5 份）。").arg(name),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes) {
+            return;
+        }
+        QString error;
+        if (!saveBackupPinState(QDir(backupRoot).filePath(name), name, false, &error)) {
+            QMessageBox::warning(&dlg, QStringLiteral("取消收藏"), error);
+            return;
+        }
+        txtGitLog->append(
+            QStringLiteral("<font color='gray'>[备份] 已取消收藏: %1</font>").arg(name));
+        managed = true;
+        reload();
+    });
+
+    if (dlg.exec() != QDialog::Accepted || chosenName.trimmed().isEmpty()) {
+        if (!managed) {
+            txtGitLog->append(QStringLiteral("<font color='gray'>[备份] 已取消使用备份。</font>"));
+        }
         return;
     }
 
-    const QString stampDir = QDir(scpDeployBackupRoot(dir)).filePath(stamp);
+    const QString targetIp = cmbScpTargetIp ? cmbScpTargetIp->currentText().trimmed() : QString();
+    const QString password = txtScpPassword ? txtScpPassword->text() : QString();
+    saveScpTargetHistory();
+
+    const QString stampDir = QDir(backupRoot).filePath(chosenName);
     QDir folder(stampDir);
     if (!folder.exists()) {
         txtGitLog->append(
@@ -10608,7 +10978,7 @@ void MainWindow::onScpUseBackupClicked()
         chosen = files.first();
     }
     if (!chosen.exists()) {
-        const QString msg = QStringLiteral("时间戳 %1 下没有可回传的文件。").arg(stamp);
+        const QString msg = QStringLiteral("备份 %1 下没有可回传的文件。").arg(chosenName);
         txtGitLog->append(QStringLiteral("<font color='orange'>[备份] %1</font>").arg(msg));
         QMessageBox::warning(this, QStringLiteral("使用备份"), msg);
         return;
@@ -10616,7 +10986,7 @@ void MainWindow::onScpUseBackupClicked()
 
     txtGitLog->append(
         QStringLiteral("<font color='cyan'>[备份] 使用 %1 回传 %2</font>")
-            .arg(stamp, chosen.fileName()));
+            .arg(chosenName, chosen.fileName()));
     startScpStopAndUpload(dir, targetIp, password, chosen.fileName(), chosen.absoluteFilePath());
 }
 
@@ -10626,24 +10996,31 @@ void MainWindow::pruneScpDeployBackups(const QString &backupRoot, int maxKeep)
         return;
     }
 
-    QDir root(backupRoot);
-    if (!root.exists()) {
+    QList<ScpBackupEntry> rotating;
+    const QList<ScpBackupEntry> entries = loadScpBackupEntries(backupRoot);
+    for (const ScpBackupEntry &entry : entries) {
+        if (!entry.pinned) {
+            rotating.append(entry);
+        }
+    }
+    if (rotating.size() <= maxKeep) {
         return;
     }
 
-    const QFileInfoList dirs =
-        root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
-    if (dirs.size() <= maxKeep) {
-        return;
-    }
+    std::sort(rotating.begin(), rotating.end(), [](const ScpBackupEntry &a, const ScpBackupEntry &b) {
+        if (a.createdKey != b.createdKey) {
+            return a.createdKey < b.createdKey;
+        }
+        return a.name < b.name;
+    });
 
-    const int removeCount = dirs.size() - maxKeep;
+    const int removeCount = rotating.size() - maxKeep;
     for (int i = 0; i < removeCount; ++i) {
-        QDir(dirs.at(i).absoluteFilePath()).removeRecursively();
+        QDir(rotating.at(i).path).removeRecursively();
         if (txtGitLog) {
             txtGitLog->append(
                 QStringLiteral("<font color='gray'>[备份] 已删除最旧备份: %1</font>")
-                    .arg(dirs.at(i).fileName()));
+                    .arg(rotating.at(i).name));
         }
     }
 }

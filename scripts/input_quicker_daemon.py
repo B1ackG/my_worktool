@@ -305,22 +305,12 @@ def ensure_profile_bindings(config: dict[str, Any]) -> bool:
     changed = False
     for spec in default_config()["bindings"]:
         spec_id = str(spec.get("id", ""))
-        index = by_id.get(spec_id)
-        if index is None:
-            bindings.append(json.loads(json.dumps(spec)))
-            by_id[spec_id] = len(bindings) - 1
-            changed = True
+        if spec_id in by_id:
+            # Preserve user edits; only insert missing factory IDs.
             continue
-        item = bindings[index]
-        if item.get("trigger") != spec["trigger"]:
-            item["trigger"] = json.loads(json.dumps(spec["trigger"]))
-            changed = True
-        if item.get("action") != spec["action"]:
-            item["action"] = json.loads(json.dumps(spec["action"]))
-            changed = True
-        if item.get("name") != spec["name"]:
-            item["name"] = spec["name"]
-            changed = True
+        bindings.append(json.loads(json.dumps(spec)))
+        by_id[spec_id] = len(bindings) - 1
+        changed = True
     return changed
 
 
