@@ -151,7 +151,8 @@ GitStageReviewDialog::GitStageReviewDialog(const QString &repoDir,
     layout->addLayout(quickRow);
 
     m_lblAutoIgnore = new QLabel(
-        QStringLiteral("未勾选：确认后写入 .gitignore（有扩展名 → *.ext；无扩展名 → 相对路径+文件名）。"
+        QStringLiteral("未勾选：确认后写入 .gitignore（有扩展名 → *.ext；无扩展名 → 相对路径+文件名），"
+                       "但「工程引用」的未勾选项不写忽略规则。"
                        "「危险」默认不勾，但用户与 DeepSeek 可勾选并以 git add -f 强制暂存。"
                        "确认后会对「已跟踪、未勾选且应忽略」的路径执行 git rm --cached（不删文件）。"),
         this);
@@ -205,11 +206,14 @@ void GitStageReviewDialog::rebuildSummary()
     int checked = 0;
     int blocked = 0;
     int suspicious = 0;
+    int referenced = 0;
     for (int row = 0; row < m_entries.size(); ++row) {
         if (m_entries.at(row).risk == GitStageRisk::Blocked)
             ++blocked;
         else if (m_entries.at(row).risk == GitStageRisk::Suspicious)
             ++suspicious;
+        if (m_entries.at(row).referenced)
+            ++referenced;
         const QTableWidgetItem *item = m_table->item(row, ColCheck);
         if (item && item->checkState() == Qt::Checked)
             ++checked;
@@ -218,11 +222,12 @@ void GitStageReviewDialog::rebuildSummary()
         GitStageGuard::suggestIgnorePatterns(pathsForIgnoreSuggestion(), true);
     QString summary =
         QStringLiteral("共 %1 项待处理：危险 %2（规则默认不勾，用户/AI 可勾选强制暂存），"
-                       "可疑 %3（默认不勾），已勾选 %4。\n"
-                       "将写入忽略规则：%5")
+                       "可疑 %3（默认不勾），工程引用 %4，已勾选 %5。\n"
+                       "将写入忽略规则：%6")
             .arg(m_entries.size())
             .arg(blocked)
             .arg(suspicious)
+            .arg(referenced)
             .arg(checked)
             .arg(ignorePatterns.isEmpty() ? QStringLiteral("（无）")
                                           : ignorePatterns.join(QLatin1String(", ")));
@@ -240,6 +245,9 @@ QStringList GitStageReviewDialog::pathsForIgnoreSuggestion() const
         const bool checked = item && item->checkState() == Qt::Checked;
         // 已勾选 = 用户/AI 要提交，不要写入 ignore。
         if (checked)
+            continue;
+        // 工程引用的资源只是「这次先不提交」，不应据此给全仓库加 *.png 之类的通配规则。
+        if (e.referenced)
             continue;
         if (e.risk == GitStageRisk::Blocked) {
             if (GitStageGuard::isExtensionLessDangerous(e.path, nullptr))
@@ -305,6 +313,9 @@ void GitStageReviewDialog::startDeepSeekClassify(bool interactive)
         "完整 SDK 解压树、超大缓存包通常不提交。\n"
         "4) 未跟踪的杂散数据（csv/日志/临时 txt）默认不提交；若明显是项目需要的资产可 stage=true。\n"
         "5) 对危险项：仅在确有提交必要时 stage=true，并在 reason 说明为何覆盖规则。\n"
+        "6) 规则原因含「工程引用」的路径，表示该文件被 .qrc/.ui/.pro/.pri 引用，"
+        "是工程实际使用的资源（图片、qml、字体等），即使命中忽略规则也应 stage=true。\n"
+        "7) 「匹配忽略规则: !xxx」这类否定规则表示文件**未被忽略**，不要当作应忽略处理。\n"
         "只输出 JSON，不要 Markdown，不要解释。格式：\n"
         "{\"files\":[{\"path\":\"相对路径\",\"stage\":true,\"reason\":\"一句话中文原因\"}]}\n"
         "必须为输入中的每个 path 给出一条；path 必须与输入完全一致。");

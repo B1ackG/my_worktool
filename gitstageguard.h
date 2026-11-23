@@ -18,6 +18,7 @@ struct GitStageEntry {
     GitStageRisk risk = GitStageRisk::Normal;
     QString reason;
     bool untracked = false;
+    bool referenced = false; ///< 被 .qrc/.ui/.pro/.pri 引用（工程资产）
     qint64 sizeBytes = -1;
 };
 
@@ -46,7 +47,8 @@ public:
 
     /**
      * Suggest .gitignore patterns (e.g. *.csv) for the given paths.
-     * When skipSourceLike is true, common source/project extensions are omitted.
+     * When skipSourceLike is true, common source/project extensions and image/media/font
+     * assets are omitted (a global *.png would break .qrc-referenced resources).
      * Extension-less paths use exact relative path + basename (no dir/* + !dir/*.*).
      */
     static QStringList suggestIgnorePatterns(const QStringList &paths, bool skipSourceLike = true);
@@ -60,6 +62,12 @@ public:
 
     /** Tracked files that match ignore rules (--no-index); candidates for git rm --cached. */
     static QStringList trackedIgnoredPaths(const QString &repoDir);
+
+    /**
+     * Assets referenced by .qrc / .ui / .pro / .pri, keyed by lower-cased repo-relative path.
+     * Values hold the referencing file (e.g. "res.qrc") for the reason text.
+     */
+    static QHash<QString, QString> referencedAssets(const QString &repoDir);
 
     static QString riskLabel(GitStageRisk risk);
 };

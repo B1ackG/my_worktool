@@ -25,6 +25,24 @@ DeepSeekClient::DeepSeekClient(QObject *parent)
 {
 }
 
+DeepSeekClient::~DeepSeekClient()
+{
+    abort();
+}
+
+void DeepSeekClient::abort()
+{
+    if (!m_reply) {
+        m_busy = false;
+        return;
+    }
+    QNetworkReply *reply = m_reply;
+    m_reply = nullptr;
+    m_busy = false;
+    reply->disconnect(this);
+    reply->abort();
+}
+
 QString DeepSeekClient::apiKey()
 {
     QSettings s(QString::fromLatin1(kOrg), QString::fromLatin1(kApp));

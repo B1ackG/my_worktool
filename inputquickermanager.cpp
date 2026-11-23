@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QSaveFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QProcessEnvironment>
@@ -1127,13 +1128,17 @@ void InputQuickerManager::writeJsonConfig() const
     root.insert(QStringLiteral("grabDevice"), grabDeviceValue);
     root.insert(QStringLiteral("bindings"), bindingsArray);
 
-    QFile file(configFilePath());
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) {
+    QSaveFile file(configFilePath());
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
         emit const_cast<InputQuickerManager *>(this)->logMessage(
             QStringLiteral("[快捷助手] 写入配置失败: %1").arg(file.errorString()));
         return;
     }
     file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    if (!file.commit()) {
+        emit const_cast<InputQuickerManager *>(this)->logMessage(
+            QStringLiteral("[快捷助手] 写入配置失败: %1").arg(file.errorString()));
+    }
 }
 
 void InputQuickerManager::readJsonConfig()

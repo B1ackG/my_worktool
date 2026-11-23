@@ -3,9 +3,11 @@
 #include "platformprefs.h"
 
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QSet>
 #include <QTextStream>
 
@@ -50,6 +52,22 @@ bool isDeployBackupPath(const QString &path)
     return pathUnderDir(path, QStringLiteral("备份"));
 }
 
+/**
+ * Image / media / font assets. Writing a global "*.png" into .gitignore breaks Qt projects
+ * whose .qrc references those files, so these are never auto-ignored even when unchecked.
+ */
+bool isAssetLikeExtension(const QString &extensionLower)
+{
+    static const QSet<QString> kAsset = {
+        QStringLiteral("png"),  QStringLiteral("jpg"),  QStringLiteral("jpeg"),
+        QStringLiteral("bmp"),  QStringLiteral("gif"),  QStringLiteral("svg"),
+        QStringLiteral("ico"),  QStringLiteral("webp"), QStringLiteral("ttf"),
+        QStringLiteral("otf"),  QStringLiteral("wav"),  QStringLiteral("mp3"),
+        QStringLiteral("qm"),
+    };
+    return kAsset.contains(extensionLower);
+}
+
 bool matchesKnownLogName(const QString &path)
 {
     const QString name = fileNameOf(normalizeRepoPath(path)).toLower();
@@ -75,6 +93,25 @@ QString unquotePorcelainPath(QString path)
         path.replace(QLatin1String("\\\\"), QLatin1String("\\"));
     }
     return normalizeRepoPath(path);
+}
+
+/** Directories not worth scanning for resource references (build output, VCS, vendored). */
+bool shouldSkipReferenceScan(const QString &relPath)
+{
+    const QStringList parts = relPath.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    for (int i = 0; i + 1 < parts.size(); ++i) { // last segment is the file itself
+        const QString &seg = parts.at(i);
+        if (seg.startsWith(QLatin1Char('.')))
+            return true;
+        if (seg.startsWith(QLatin1String("build")))
+            return true;
+        if (seg == QLatin1String("debug") || seg == QLatin1String("release")
+            || seg == QLatin1String("dist") || seg == QLatin1String("node_modules")
+            || seg == QLatin1String("third_party") || seg == QLatin1String("archive")) {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -136,6 +173,11 @@ QHash<QString, QString> GitStageGuard::ignoredPathReasons(const QString &repoDir
         fields.removeLast();
 
     auto addReason = [&](const QString &path, const QString &source, const QString &pattern) {
+        // git check-ignore -v 也会输出「否定模式」（如 !Picture/*.png）并返回 0，
+        // 这表示该路径**未**被忽略（被后面的 ! 规则重新纳入），不能计入忽略集合。
+        if (pattern.startsWith(QLatin1Char('!')))
+            return;
+
         const QString p = normalizeRepoPath(path);
         if (p.isEmpty())
             return;
@@ -324,6 +366,53 @@ QString GitStageGuard::riskLabel(GitStageRisk risk)
     }
 }
 
+QHash<QString, QString> GitStageGuard::referencedAssets(const QString &repoDir)
+{
+    QHash<QString, QString> result;
+    if (repoDir.trimmed().isEmpty() || !QDir(repoDir).exists())
+        return result;
+
+    // Resource declaration files are the authoritative source for Qt project assets;
+    // scanning every .cpp would be too expensive on large repos.
+    static const QRegularExpression assetRe(
+        QStringLiteral(R"((?:[A-Za-z0-9_.\-]+/)*[A-Za-z0-9_.\-]+\.)"
+                       R"((?:png|jpe?g|bmp|gif|svg|ico|webp|qml|ttf|otf|wav|mp3|qm))"),
+        QRegularExpression::CaseInsensitiveOption);
+
+    const QStringList filters = {QStringLiteral("*.qrc"), QStringLiteral("*.ui"),
+                                 QStringLiteral("*.pro"), QStringLiteral("*.pri")};
+    QDirIterator it(repoDir, filters, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString filePath = it.next();
+        const QString relFile = QDir(repoDir).relativeFilePath(filePath);
+        if (shouldSkipReferenceScan(relFile))
+            continue;
+
+        QFile file(filePath);
+        if (file.size() <= 0 || file.size() > 4LL * 1024 * 1024)
+            continue;
+        if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+            continue;
+        const QString text = QString::fromUtf8(file.readAll());
+        file.close();
+
+        auto matchIt = assetRe.globalMatch(text);
+        while (matchIt.hasNext()) {
+            QString p = matchIt.next().captured(0);
+            // ": /Picture/x.png" / "qrc:/Picture/x.png" / "/Picture/x.png" → "Picture/x.png"
+            while (p.startsWith(QLatin1Char('/')))
+                p.remove(0, 1);
+            p = normalizeRepoPath(p);
+            if (p.isEmpty())
+                continue;
+            const QString key = p.toLower();
+            if (!result.contains(key))
+                result.insert(key, relFile);
+        }
+    }
+    return result;
+}
+
 QVector<GitStageEntry> GitStageGuard::collectPending(const QString &repoDir, QString *error)
 {
     QVector<GitStageEntry> entries;
@@ -402,6 +491,7 @@ QVector<GitStageEntry> GitStageGuard::collectPending(const QString &repoDir, QSt
         allPaths << e.path;
 
     const QHash<QString, QString> ignored = ignoredPathReasons(repoDir, allPaths);
+    const QHash<QString, QString> referenced = referencedAssets(repoDir);
 
     for (GitStageEntry &entry : entries) {
         if (isDeployBackupPath(entry.path)) {
@@ -413,6 +503,17 @@ QVector<GitStageEntry> GitStageGuard::collectPending(const QString &repoDir, QSt
         if (isExtensionLessDangerous(entry.path, &noExtReason)) {
             entry.risk = GitStageRisk::Blocked;
             entry.reason = noExtReason;
+            continue;
+        }
+        // 被 .qrc/.ui/.pro 引用的资源是工程资产：即使命中忽略规则也按正常处理，
+        // 否则「用了的图片」会被判危险并默认不勾选。
+        const QString refBy = referenced.value(normalizeRepoPath(entry.path).toLower());
+        if (!refBy.isEmpty()) {
+            entry.referenced = true;
+            entry.risk = GitStageRisk::Normal;
+            entry.reason = ignored.contains(entry.path)
+                ? QStringLiteral("工程引用: %1（命中忽略规则，但工程在用）").arg(refBy)
+                : QStringLiteral("工程引用: %1").arg(refBy);
             continue;
         }
         if (ignored.contains(entry.path)) {
@@ -481,7 +582,7 @@ QStringList GitStageGuard::suggestIgnorePatterns(const QStringList &paths, bool 
         const bool noExt = (dot < 0);
 
         if (!noExt) {
-            if (skipSourceLike && isSourceLikeExtension(ext))
+            if (skipSourceLike && (isSourceLikeExtension(ext) || isAssetLikeExtension(ext)))
                 continue;
             if (!ext.isEmpty())
                 patterns.insert(QStringLiteral("*.") + ext);

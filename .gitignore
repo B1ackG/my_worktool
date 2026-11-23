@@ -88,3 +88,20 @@ docs/180
 
 # Added by Assistant staging review
 normol
+
+# Assistant 工具产生的本地数据（记忆、验证截图）
+.workbuddy/
+
+# 安全删除机制的回收站（删文件后会自动重建，按目录忽略而非逐文件）
+.Trash-0/
+
+# 编辑器/LibreOffice 临时锁文件（如 docs/.~lock.180.csv#）
+.~lock.*#
+
+# 文档目录内的打包产物与带时间戳的备份
+# 注意：不要写成全局 *.zip / *.md / *.csv#，否则会把已跟踪文档一并移出索引
+docs/*.zip
+*.bak.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]
+
+# Added by Assistant staging review
+*.md

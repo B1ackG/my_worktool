@@ -167,7 +167,7 @@ QString programOrError(const QString &name, QString *errorOut)
 } // namespace
 
 bool startSsh(QProcess *process, const QString &targetIp, const QString &remoteCommand,
-              const QString &password, QString *errorOut)
+              const QString &password, QString *errorOut, bool allocateTty)
 {
     if (!prepareProcess(process, password, errorOut)) {
         return false;
@@ -177,6 +177,10 @@ bool startSsh(QProcess *process, const QString &targetIp, const QString &remoteC
         return false;
     }
     QStringList args = authOptions(password);
+    if (allocateTty) {
+        // 与手动 ssh 登录一致：分配 PTY，并让远端按登录+交互 shell 加载 profile。
+        args << QStringLiteral("-tt");
+    }
     args << QStringLiteral("root@%1").arg(targetIp) << remoteCommand;
     process->start(program, args);
     return true;

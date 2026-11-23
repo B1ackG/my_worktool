@@ -1,0 +1,7 @@
+<RCC>
+    <qresource prefix="/ui">
+        <file alias="check-white.png">ui/check-white.png</file>
+        <file alias="chevron-down.png">ui/chevron-down.png</file>
+        <file alias="chevron-up.png">ui/chevron-up.png</file>
+    </qresource>
+</RCC>

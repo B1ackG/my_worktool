@@ -19,7 +19,7 @@ InputQuickerWidget::InputQuickerWidget(QWidget *parent)
 {
     QLabel *header = new QLabel(QStringLiteral("快捷助手"), this);
     header->setStyleSheet(QStringLiteral(
-        "font-size: 20px; font-weight: 700; color: #1f2a37; letter-spacing: 0.2px;"));
+        "font-size: 18px; font-weight: 600; color: #1d1d1f; letter-spacing: 0.1px;"));
 
 #ifdef Q_OS_WIN
     QLabel *hint = new QLabel(
@@ -33,7 +33,7 @@ InputQuickerWidget::InputQuickerWidget(QWidget *parent)
         this);
 #endif
     hint->setWordWrap(true);
-    hint->setStyleSheet(QStringLiteral("color: #5b6b7c; margin: 2px 0 10px 0;"));
+    hint->setStyleSheet(QStringLiteral("color: #6e6e73; margin: 2px 0 10px 0;"));
 
     chkEnabled = new QCheckBox(QStringLiteral("启用映射守护（开机自启）"), this);
     chkEnabled->setChecked(true);
@@ -54,15 +54,15 @@ InputQuickerWidget::InputQuickerWidget(QWidget *parent)
     lblStatus->setAlignment(Qt::AlignVCenter | Qt::AlignLeft);
     lblStatus->setMinimumWidth(140);
     lblStatus->setStyleSheet(QStringLiteral(
-        "font-weight: 600; color: #334155; background: #e8eef5; border-radius: 4px; padding: 4px 10px;"));
+        "font-weight: 600; color: #6e6e73; background: #f2f2f6; border-radius: 7px; padding: 4px 10px;"));
 
     QFrame *controlBar = new QFrame(this);
     controlBar->setObjectName(QStringLiteral("quickerControlBar"));
     controlBar->setStyleSheet(QStringLiteral(
         "#quickerControlBar {"
         "  background: #ffffff;"
-        "  border: 1px solid #d5dde5;"
-        "  border-radius: 8px;"
+        "  border: 1px solid #e8e8ed;"
+        "  border-radius: 10px;"
         "}"
         "#quickerControlBar QLabel { color: #475569; }"));
     QHBoxLayout *topRow = new QHBoxLayout(controlBar);
@@ -90,14 +90,14 @@ InputQuickerWidget::InputQuickerWidget(QWidget *parent)
     tblBindings->setShowGrid(false);
     tblBindings->verticalHeader()->setVisible(false);
     tblBindings->setStyleSheet(QStringLiteral(
-        "QTableWidget { alternate-background-color: #f7fafc; }"
+        "QTableWidget { alternate-background-color: #fafafc; }"
         "QTableWidget::item { padding: 4px; }"));
 
     btnAddBinding = new QPushButton(QStringLiteral("＋ 新增规则"), this);
     btnAddBinding->setStyleSheet(QStringLiteral(
         "QPushButton {"
-        "  background: #2f6fed; color: white; border: none; font-weight: 600;"
-        "  padding: 7px 16px; border-radius: 6px;"
+        "  background: #007aff; color: white; border: 1px solid #007aff; font-weight: 600;"
+        "  padding: 6px 16px; border-radius: 8px;"
         "}"
         "QPushButton:hover { background: #245bd1; }"
         "QPushButton:pressed { background: #1e4dad; }"));
@@ -143,7 +143,7 @@ InputQuickerWidget::InputQuickerWidget(QWidget *parent)
     const InputQuickerEnvCheck env = manager->runEnvironmentCheck();
     if (!env.messages.isEmpty()) {
         hint->setText(env.messages.join(QLatin1Char('\n')));
-        hint->setStyleSheet(QStringLiteral("color: #b71c1c; margin-bottom: 4px;"));
+        hint->setStyleSheet(QStringLiteral("color: #e03128; margin-bottom: 4px;"));
     }
 #else
     populateDevices();
@@ -258,6 +258,8 @@ void InputQuickerWidget::refreshBindingsTable()
         QWidget *actionWidget = new QWidget(tblBindings);
         QPushButton *editButton = new QPushButton(QStringLiteral("编辑"), actionWidget);
         QPushButton *deleteButton = new QPushButton(QStringLiteral("删除"), actionWidget);
+        editButton->setMinimumHeight(24);
+        deleteButton->setMinimumHeight(24);
         editButton->setProperty("bindingId", binding.id);
         deleteButton->setProperty("bindingId", binding.id);
         QHBoxLayout *actionLayout = new QHBoxLayout(actionWidget);
@@ -268,6 +270,8 @@ void InputQuickerWidget::refreshBindingsTable()
         connect(editButton, &QPushButton::clicked, this, &InputQuickerWidget::onEditBindingClicked);
         connect(deleteButton, &QPushButton::clicked, this, &InputQuickerWidget::onDeleteBindingClicked);
     }
+    // 行高随按钮自适应，避免单元格内按钮被裁切
+    tblBindings->resizeRowsToContents();
 }
 
 void InputQuickerWidget::onEnabledToggled(bool checked)
@@ -395,13 +399,13 @@ void InputQuickerWidget::updateStatus(const QString &status)
     lblStatus->setText(QStringLiteral("状态: %1").arg(status));
     if (status.startsWith(QStringLiteral("守护脚本运行中"))) {
         lblStatus->setStyleSheet(QStringLiteral(
-            "font-weight: 600; color: #166534; background: #dcfce7; border-radius: 4px; padding: 4px 10px;"));
+            "font-weight: 600; color: #1b7f3b; background: #e8f8ee; border-radius: 7px; padding: 4px 10px;"));
     } else if (status.startsWith(QStringLiteral("已关闭"))) {
         lblStatus->setStyleSheet(QStringLiteral(
-            "font-weight: 600; color: #475569; background: #e8eef5; border-radius: 4px; padding: 4px 10px;"));
+            "font-weight: 600; color: #6e6e73; background: #f2f2f6; border-radius: 7px; padding: 4px 10px;"));
     } else {
         lblStatus->setStyleSheet(QStringLiteral(
-            "font-weight: 600; color: #9a3412; background: #ffedd5; border-radius: 4px; padding: 4px 10px;"));
+            "font-weight: 600; color: #b25e00; background: #fff4e5; border-radius: 7px; padding: 4px 10px;"));
     }
 }
 
@@ -563,7 +567,7 @@ QString InputQuickerWidget::actionDisplayText(const QJsonObject &action) const
         const QString preset = action.value(QStringLiteral("preset")).toString();
         const QString tapPreset = action.value(QStringLiteral("tapPreset")).toString();
         if (preset == QStringLiteral("window_snap_horizontal") && !tapPreset.isEmpty()) {
-            return QStringLiteral("预设: 左右分屏 / 短按 %1").arg(tapPreset);
+            return QStringLiteral("预设: 左/右/上分屏，向下显示桌面 / 短按 %1").arg(tapPreset);
         }
         return QStringLiteral("预设: %1").arg(preset);
     }

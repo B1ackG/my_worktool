@@ -65,12 +65,16 @@ PRESETS: dict[str, str] = {
     "media_next": "XF86AudioNext",
     "media_prev": "XF86AudioPrev",
     "super": "super",
-    # Tiling Assistant / Mutter: Super+Left/Right
+    # Tiling Assistant / Mutter: Super+Left/Right/Up/Down
     "window_snap_left": "super+Left",
     "window_snap_right": "super+Right",
+    "window_snap_up": "super+Up",
+    "window_snap_down": "super+Down",
+    # GNOME: org.gnome.desktop.wm.keybindings show-desktop
+    "show_desktop": "super+d",
 }
 
-# Hold+drag: accumulate REL_X until release; horizontal dominance required.
+# Hold+drag: accumulate REL_X/REL_Y until release; dominant axis wins.
 DEFAULT_HOLD_DRAG_THRESHOLD = 100
 
 RUNNING = True
@@ -84,6 +88,7 @@ class HoldDragSession:
     threshold: int
     dx: int = 0
     dy: int = 0
+    closed_overview: bool = False
 
 
 def log(message: str) -> None:
@@ -94,6 +99,120 @@ def log(message: str) -> None:
             f.write(message + "\n")
     except OSError:
         pass
+
+
+# #region agent log
+_AGENT_LOG_PATH = Path("/home/l/.cursor/debug-logs/debug-dddc3d.log")
+_AGENT_COUNTS: dict[str, int] = {
+    "reload": 0,
+    "send_key": 0,
+    "path_change": 0,
+    "x11_timeout": 0,
+    "overview": 0,
+}
+
+
+def _agent_log(hypothesis_id: str, message: str, data: dict[str, Any] | None = None) -> None:
+    try:
+        payload = {
+            "sessionId": "dddc3d",
+            "timestamp": int(time.time() * 1000),
+            "location": "input_quicker_daemon.py",
+            "hypothesisId": hypothesis_id,
+            "message": message,
+            "data": data or {},
+            "runId": "pre-fix",
+        }
+        _AGENT_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with _AGENT_LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _mem_snapshot() -> dict[str, int]:
+    out: dict[str, int] = {}
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith(
+                    ("MemAvailable:", "MemFree:", "SwapFree:", "CommitLimit:", "Committed_AS:")
+                ):
+                    parts = line.split()
+                    out[parts[0].rstrip(":")] = int(parts[1])
+    except OSError:
+        pass
+    return out
+
+
+def _mx_event_paths() -> list[str]:
+    paths: list[str] = []
+    name = ""
+    try:
+        with open("/proc/bus/input/devices", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("N: Name="):
+                    name = line.split("=", 1)[-1].strip().strip('"')
+                elif line.startswith("H: Handlers=") and "mx master 3s" in name.casefold():
+                    for tok in line.split():
+                        if tok.startswith("event"):
+                            paths.append("/dev/input/" + tok)
+                    name = ""
+    except OSError:
+        pass
+    return paths
+
+
+def _x11_ping() -> dict[str, Any]:
+    display = os.environ.get("DISPLAY", ":1")
+    t0 = time.monotonic()
+    try:
+        result = subprocess.run(
+            ["xprop", "-root", "_NET_ACTIVE_WINDOW"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=0.4,
+            env={**os.environ, "DISPLAY": display},
+        )
+        return {
+            "ok": result.returncode == 0,
+            "ms": int((time.monotonic() - t0) * 1000),
+            "timeout": False,
+        }
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "ms": 400, "timeout": True}
+    except Exception as exc:
+        return {
+            "ok": False,
+            "ms": int((time.monotonic() - t0) * 1000),
+            "error": type(exc).__name__,
+        }
+
+
+def _shell_state() -> dict[str, Any]:
+    data: dict[str, Any] = {}
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            comm_path = Path("/proc") / entry / "comm"
+            try:
+                if comm_path.read_text(encoding="utf-8").strip() != "gnome-shell":
+                    continue
+                data["gnomePid"] = int(entry)
+                data["wchan"] = Path("/proc", entry, "wchan").read_text(encoding="utf-8").strip()
+                for line in Path("/proc", entry, "status").read_text(encoding="utf-8").splitlines():
+                    if line.startswith("State:"):
+                        data["state"] = line.split(":", 1)[1].strip()
+                        break
+                break
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return data
+# #endregion
 
 
 def handle_stop(_signum: int, _frame: Any) -> None:
@@ -269,7 +388,9 @@ def load_config() -> dict[str, Any]:
             loaded = json.load(f)
     except Exception as exc:
         log(f"WARN: failed to read config: {exc}")
-        return default_config()
+        # Do not return a fresh default here: callers that save after
+        # apply_required_pointer_profile would overwrite the real file.
+        raise
 
     if not isinstance(loaded, dict):
         return default_config()
@@ -282,9 +403,20 @@ def load_config() -> dict[str, Any]:
 
 def save_config(config: dict[str, Any]) -> None:
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with CONFIG_PATH.open("w", encoding="utf-8") as f:
-        json.dump(config, f, indent=4, ensure_ascii=False)
-        f.write("\n")
+    tmp_path = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
+    try:
+        with tmp_path.open("w", encoding="utf-8") as f:
+            json.dump(config, f, indent=4, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, CONFIG_PATH)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 SIDE_PROFILE_IDS = frozenset({"default-side-prev", "default-side-next"})
@@ -334,17 +466,43 @@ def apply_required_pointer_profile(config: dict[str, Any], mx_present: bool) -> 
 
 
 def send_key(combo: str) -> None:
+    t0 = time.monotonic()
+    timed_out = False
+    rc: int | None = None
+    err = ""
     try:
-        subprocess.run(
+        result = subprocess.run(
             ["xdotool", "key", combo],
             check=False,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            timeout=2,
         )
+        rc = result.returncode
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        log("ERROR: xdotool timed out after 2s")
     except FileNotFoundError:
+        err = "missing"
         log("ERROR: xdotool not found. Install: sudo apt install xdotool")
     except Exception as exc:
+        err = type(exc).__name__
         log(f"ERROR: xdotool failed: {exc}")
+    # #region agent log
+    _AGENT_COUNTS["send_key"] += 1
+    _agent_log(
+        "H1",
+        "send_key",
+        {
+            "combo": combo,
+            "ms": int((time.monotonic() - t0) * 1000),
+            "timeout": timed_out,
+            "rc": rc,
+            "err": err,
+            "count": _AGENT_COUNTS["send_key"],
+        },
+    )
+    # #endregion
 
 
 def run_command(command: str) -> None:
@@ -453,6 +611,14 @@ def toggle_activities_overview() -> None:
         return
 
     target = not current
+    # #region agent log
+    _AGENT_COUNTS["overview"] += 1
+    _agent_log(
+        "H1",
+        "overview_toggle_start",
+        {"current": current, "target": target, "count": _AGENT_COUNTS["overview"]},
+    )
+    # #endregion
     deadline = time.monotonic() + 0.40
     last_after: bool | None = current
     while time.monotonic() < deadline:
@@ -463,6 +629,13 @@ def toggle_activities_overview() -> None:
             last_after = _gdbus_get_overview_active()
             if last_after == target:
                 log(f"INFO: OverviewActive -> {target}")
+                # #region agent log
+                _agent_log(
+                    "H1",
+                    "overview_toggle_ok",
+                    {"target": target, "ms": int((time.monotonic() - deadline + 0.40) * 1000)},
+                )
+                # #endregion
                 return
             time.sleep(0.025)
         time.sleep(0.03)
@@ -471,13 +644,56 @@ def toggle_activities_overview() -> None:
         f"WARN: OverviewActive did not become {target} "
         f"(last={last_after}); not falling back to alt+F1"
     )
+    # #region agent log
+    _agent_log(
+        "H1",
+        "overview_toggle_fail",
+        {"target": target, "last": last_after},
+    )
+    # #endregion
 
 
-def snap_window_horizontal(side: str, binding_name: str) -> None:
-    """Snap focused window left/right via Super+Left/Right (Tiling Assistant)."""
-    preset = "window_snap_left" if side == "left" else "window_snap_right"
+def dismiss_overview() -> bool:
+    """Close GNOME Activities before a hold-drag so overview DND cannot keep the grab."""
+    current = _gdbus_get_overview_active()
+    if current is False:
+        return True
+    deadline = time.monotonic() + 0.40
+    last_after = current
+    while time.monotonic() < deadline:
+        if not _gdbus_set_overview_active(False):
+            time.sleep(0.05)
+            continue
+        for _ in range(8):
+            last_after = _gdbus_get_overview_active()
+            if last_after is False:
+                log("INFO: OverviewActive -> False (dismiss before hold-drag)")
+                return True
+            time.sleep(0.025)
+        time.sleep(0.03)
+    log(f"WARN: failed to dismiss GNOME overview (last={last_after})")
+    return False
+
+
+def snap_window(direction: str, binding_name: str) -> None:
+    """Snap focused window via Super+Left/Right/Up/Down (Tiling Assistant)."""
+    overview = _gdbus_get_overview_active()
+    # Super+Arrow while GNOME Activities is open breaks dnd.js: the shell
+    # keeps the X11 pointer/keyboard grab after currentDraggable becomes null.
+    if overview is True:
+        log(
+            f"WARN: [{binding_name}] skip window snap {direction}: "
+            "GNOME overview is active"
+        )
+        return
+    preset = {
+        "left": "window_snap_left",
+        "right": "window_snap_right",
+        "up": "window_snap_up",
+        "down": "window_snap_down",
+    }[direction]
     combo = PRESETS[preset]
-    log(f"INFO: [{binding_name}] window snap {side} -> {combo}")
+    log(f"INFO: [{binding_name}] window snap {direction} -> {combo}")
     send_key(combo)
 
 
@@ -500,10 +716,16 @@ def execute_action(action: dict[str, Any], binding_name: str) -> None:
             toggle_activities_overview()
             return
         if preset == "window_snap_left":
-            snap_window_horizontal("left", binding_name)
+            snap_window("left", binding_name)
             return
         if preset == "window_snap_right":
-            snap_window_horizontal("right", binding_name)
+            snap_window("right", binding_name)
+            return
+        if preset == "window_snap_up":
+            snap_window("up", binding_name)
+            return
+        if preset == "window_snap_down":
+            snap_window("down", binding_name)
             return
         if preset == "window_snap_horizontal":
             # Direction is chosen by hold-drag; calling this alone is a no-op.
@@ -533,6 +755,20 @@ def resolve_device_path(config: dict[str, Any]) -> str:
             f"INFO: device path changed {configured} -> {path}"
             + (f" ({name})" if name else "")
         )
+        # #region agent log
+        _AGENT_COUNTS["path_change"] += 1
+        _agent_log(
+            "H2",
+            "device_path_changed",
+            {
+                "configured": configured,
+                "path": path,
+                "name": name,
+                "mxPaths": _mx_event_paths(),
+                "count": _AGENT_COUNTS["path_change"],
+            },
+        )
+        # #endregion
     elif configured_name and not configured:
         log(f"INFO: resolved device by name '{configured_name}' -> {path}")
     elif not configured and not configured_name:
@@ -542,7 +778,11 @@ def resolve_device_path(config: dict[str, Any]) -> str:
 
 class InputQuickerDaemon:
     def __init__(self) -> None:
-        self.config = load_config()
+        try:
+            self.config = load_config()
+        except Exception as exc:
+            log(f"WARN: {exc}; starting with default config (not saved)")
+            self.config = default_config()
         self.device: InputDevice | None = None
         self.grabbed = False
         self.active_bindings: list[dict[str, Any]] = []
@@ -552,7 +792,11 @@ class InputQuickerDaemon:
         self.wheel_normalizer = WheelDetentNormalizer()
 
     def reload_bindings(self) -> None:
-        self.config = load_config()
+        try:
+            self.config = load_config()
+        except Exception as exc:
+            log(f"WARN: keeping previous config after failed reload: {exc}")
+            return
         mx_path = find_required_pointer_path_fast()
         mx_present = bool(mx_path and os.access(mx_path, os.R_OK))
         if apply_required_pointer_profile(self.config, mx_present):
@@ -602,18 +846,39 @@ class InputQuickerDaemon:
         if not isinstance(action, dict):
             action = {}
 
-        # Require clear horizontal intent so vertical flicks don't steal the tap.
+        # Dominant axis must clear the threshold. Equal |dx|/|dy| stays horizontal.
+        # evdev REL_Y: positive is down, negative is up.
         if abs(dx) >= threshold and abs(dx) >= abs(dy):
             side = "right" if dx > 0 else "left"
             log(
                 f"INFO: hold-drag [{binding_name}] dx={dx} dy={dy} "
                 f"threshold={threshold} -> snap {side}"
             )
-            snap_window_horizontal(side, binding_name)
+            snap_window(side, binding_name)
+            return
+        if abs(dy) >= threshold:
+            if dy > 0:
+                log(
+                    f"INFO: hold-drag [{binding_name}] dx={dx} dy={dy} "
+                    f"threshold={threshold} -> show desktop"
+                )
+                execute_action({"type": "preset", "preset": "show_desktop"}, binding_name)
+            else:
+                log(
+                    f"INFO: hold-drag [{binding_name}] dx={dx} dy={dy} "
+                    f"threshold={threshold} -> snap up"
+                )
+                snap_window("up", binding_name)
             return
 
         tap_preset = str(action.get("tapPreset", "")).strip()
         if tap_preset:
+            if session.closed_overview:
+                log(
+                    f"INFO: hold-drag [{binding_name}] tap "
+                    f"(dx={dx} dy={dy}) skipped; overview already closed on press"
+                )
+                return
             log(
                 f"INFO: hold-drag [{binding_name}] tap "
                 f"(dx={dx} dy={dy}) -> {tap_preset}"
@@ -711,6 +976,17 @@ class InputQuickerDaemon:
             self.device is not None and is_required_pointer_name(self.device.name or "")
         )
         if present and mx_path and self.listening_path != mx_path:
+            # #region agent log
+            _agent_log(
+                "H2",
+                "pointer_path_mismatch",
+                {
+                    "listening": self.listening_path,
+                    "mxPath": mx_path,
+                    "mxPaths": _mx_event_paths(),
+                },
+            )
+            # #endregion
             try:
                 self.open_device()
             except (DeviceSelectionError, OSError) as exc:
@@ -741,6 +1017,18 @@ class InputQuickerDaemon:
 
     def reload(self) -> None:
         log("INFO: reloading config")
+        # #region agent log
+        _AGENT_COUNTS["reload"] += 1
+        _agent_log(
+            "H2",
+            "reload",
+            {
+                "listening": self.listening_path,
+                "configured": str(self.config.get("devicePath", "")),
+                "count": _AGENT_COUNTS["reload"],
+            },
+        )
+        # #endregion
         old_path = self.listening_path
         old_grab = bool(self.config.get("grabDevice", False))
         self.reload_bindings()
@@ -791,10 +1079,17 @@ class InputQuickerDaemon:
                     except (TypeError, ValueError):
                         threshold = DEFAULT_HOLD_DRAG_THRESHOLD
                     threshold = max(20, threshold)
+                    overview = _gdbus_get_overview_active()
+                    closed_overview = False
+                    if overview is True:
+                        # Close Activities before the mouse moves; dragging
+                        # window clones in overview leaks the X11 grab.
+                        closed_overview = dismiss_overview()
                     self.hold_session = HoldDragSession(
                         binding=binding,
                         code=code_name,
                         threshold=threshold,
+                        closed_overview=closed_overview,
                     )
                     return
                 if event.value == 0:
@@ -838,6 +1133,7 @@ class InputQuickerDaemon:
         log("INFO: input quicker daemon started")
 
         last_profile_check = 0.0
+        last_heartbeat = 0.0
         while RUNNING:
             if RELOAD_REQUESTED:
                 RELOAD_REQUESTED = False
@@ -847,6 +1143,25 @@ class InputQuickerDaemon:
             if now - last_profile_check >= 1.0:
                 last_profile_check = now
                 self.refresh_required_pointer_profile()
+            # #region agent log
+            if now - last_heartbeat >= 10.0:
+                last_heartbeat = now
+                x11 = _x11_ping()
+                if x11.get("timeout"):
+                    _AGENT_COUNTS["x11_timeout"] += 1
+                _agent_log(
+                    "H3" if x11.get("timeout") else "H4",
+                    "heartbeat",
+                    {
+                        "x11": x11,
+                        "mem": _mem_snapshot(),
+                        "mxPaths": _mx_event_paths(),
+                        "listening": self.listening_path,
+                        "shell": _shell_state(),
+                        "counts": dict(_AGENT_COUNTS),
+                    },
+                )
+            # #endregion
 
             if self.device is None:
                 if not self.open_device_with_retry("device lost"):

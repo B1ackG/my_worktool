@@ -16,6 +16,7 @@ class DeepSeekClient : public QObject
     Q_OBJECT
 public:
     explicit DeepSeekClient(QObject *parent = nullptr);
+    ~DeepSeekClient() override;
 
     bool isBusy() const { return m_busy; }
 
@@ -28,6 +29,9 @@ public:
 
     /** Non-streaming chat completion. Emits chatFinished or chatFailed. */
     void chat(const QString &systemPrompt, const QString &userPrompt);
+
+    /** Cancel an in-flight request without emitting chatFailed. */
+    void abort();
 
 signals:
     void chatFinished(const QString &content);

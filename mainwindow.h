@@ -9,6 +9,8 @@
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QGridLayout>
+#include <QPainter>
+#include <QPainterPath>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
@@ -55,37 +57,73 @@ class QEvent;
 class QRadioButton;
 class QShortcut;
 
-// A simple sparkline widget to show recent usage
+// 轻量折线图：浅色卡片底 + 强调色曲线，风格与整体主题一致
 class MonitorChart : public QWidget {
     Q_OBJECT
 public:
     explicit MonitorChart(QWidget *parent = nullptr) : QWidget(parent) {
-        setFixedSize(100, 30);
+        setMinimumSize(220, 110);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     }
     void addValue(double val) {
         values.append(val);
-        if (values.size() > 20) values.removeFirst();
+        while (values.size() > kMaxPoints)
+            values.removeFirst();
         update();
     }
     void clear() { values.clear(); update(); }
 protected:
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
-        p.setRenderHint(QPainter::Antialiasing);
-        p.fillRect(rect(), Qt::black);
-        if (values.isEmpty()) return;
-        
-        double maxVal = 100.0;
-        QPolygonF poly;
-        for (int i = 0; i < values.size(); ++i) {
-            double x = i * (width() / 20.0);
-            double y = height() - (values[i] / maxVal * height());
-            poly << QPointF(x, y);
+        p.setRenderHint(QPainter::Antialiasing, true);
+
+        const QRectF card = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+        QPainterPath cardPath;
+        cardPath.addRoundedRect(card, 10, 10);
+        p.fillPath(cardPath, QColor(0xF8F8FA));
+        p.setPen(QPen(QColor(0xE9E9EE), 1));
+        p.drawPath(cardPath);
+
+        const QRectF plot = card.adjusted(14, 14, -14, -14);
+        p.setPen(QPen(QColor(0xECECF1), 1));
+        for (int i = 1; i < 4; ++i) {
+            const qreal y = plot.top() + plot.height() * i / 4.0;
+            p.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y));
         }
-        p.setPen(QPen(Qt::cyan, 2));
-        p.drawPolyline(poly);
+        if (values.isEmpty())
+            return;
+
+        const int offset = kMaxPoints - values.size();
+        const qreal stepX = plot.width() / qreal(kMaxPoints - 1);
+        QPolygonF line;
+        for (int i = 0; i < values.size(); ++i) {
+            const qreal x = plot.left() + stepX * (offset + i);
+            const qreal v = qBound(0.0, values.at(i), 100.0);
+            const qreal y = plot.bottom() - v / 100.0 * plot.height();
+            line << QPointF(x, y);
+        }
+
+        // 曲线下方渐隐填充
+        QPolygonF area = line;
+        area << QPointF(line.last().x(), plot.bottom())
+             << QPointF(line.first().x(), plot.bottom());
+        QLinearGradient grad(0, plot.top(), 0, plot.bottom());
+        grad.setColorAt(0.0, QColor(0, 122, 255, 56));
+        grad.setColorAt(1.0, QColor(0, 122, 255, 0));
+        p.setPen(Qt::NoPen);
+        p.setBrush(grad);
+        p.drawPolygon(area);
+
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(QColor(0x007AFF), 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawPolyline(line);
+
+        p.setBrush(QColor(0x007AFF));
+        p.setPen(QPen(Qt::white, 1.5));
+        p.drawEllipse(line.last(), 3.5, 3.5);
     }
 private:
+    static constexpr int kMaxPoints = 20;
     QList<double> values;
 };
 
@@ -146,6 +184,7 @@ public:
 protected:
     void closeEvent(QCloseEvent *event) override;
     bool eventFilter(QObject *watched, QEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
 
 private slots:
     // Pages Navigation
@@ -179,8 +218,9 @@ private slots:
     void sortWaveChannels();
     void updateSimTickTimerState();
     int findWaveChannelIndex(const QString &device, quint16 addr) const;
-    int waveChannelRowForButton(const QWidget *btn) const;
     QString waveChannelDescription(const QString &device, quint16 addr) const;
+    void toggleWaveChannelAt(int row);
+    void removeWaveChannelAt(int row);
     void loadWaveChannelIntoForm(int index);
     void applyWaveChannelFromForm();
     void updateWaveFormApplyButton();
@@ -255,8 +295,11 @@ private slots:
     void onGitGoalDeleteClicked();
     void onGitGoalStartClicked();
     void onGitGoalRowDoubleClicked(int row, int column);
+    void onGitGoalContextMenu(const QPoint &pos);
     void onScpTransferClicked();
     void onScpUseBackupClicked();
+    void onScpRunRemoteClicked();
+    void onScpOpenRunLogsClicked();
     void onRebootTargetClicked();
     void onScpTargetActivated(int index);
     void saveScpTargetHistory();
@@ -308,6 +351,11 @@ private:
     void createLayouts();
     void createConnections();
     void createMenus();
+    // 依据屏幕可用区域与界面最小尺寸确定初始窗口大小/位置，避免非全屏时控件被裁掉
+    void applyInitialWindowGeometry();
+    // 控件随窗口等比缩放：resize 后延时应用，避免拖动时反复重排
+    void applyAdaptiveUiScale();
+    void updateScaledMetrics(qreal scale);
     void setupSystemTray();
     void syncAutostartActionState();
     bool isAutostartEnabled() const;
@@ -329,6 +377,7 @@ private:
     QWidget* createSerialPage();
     QWidget* createGitPage();
     QWidget* createSimulatorPage();
+    QWidget* createHmiTestPage();
     QWidget* createTcpAssistantPage();
     QWidget* createPerformancePage();
     QWidget* createLifeAssistantPage();
@@ -348,6 +397,7 @@ private:
     QWidget *serialPageWidget;
     QWidget *gitPageWidget;
     QWidget *simulatorPageWidget;
+    QWidget *hmiTestPageWidget = nullptr;
     QWidget *tcpAssistantPageWidget;
     QWidget *performancePageWidget;
     QWidget *inputQuickerPageWidget;
@@ -477,10 +527,6 @@ private:
     QComboBox *cmbGitRepoMain = nullptr;
     QLineEdit *txtGitRepoAlias = nullptr;
     QTableWidget *tblGitGoals;
-    QPushButton *btnGitGoalAdd;
-    QPushButton *btnGitGoalEdit;
-    QPushButton *btnGitGoalDelete;
-    QPushButton *btnGitGoalStart;
     QLabel *lblGitCurrentBranch;
     QLabel *lblGitMainAheadHint = nullptr;
     QComboBox *cmbGitBranches;
@@ -511,6 +557,7 @@ private:
     QLabel *lblGitPendingStatus = nullptr;
     QTimer *gitPendingStatusTimer = nullptr;
     QTimer *gitPendingBlinkTimer = nullptr;
+    QTimer *uiScaleTimer = nullptr;
     bool gitPendingBlinkOn = false;
     bool gitPendingAlertActive = false;
     QString gitPendingLastTraySignature;
@@ -526,6 +573,7 @@ private:
     QLineEdit *txtHmiTestBackend = nullptr;
     QPushButton *btnHmiTestRun = nullptr;
     QPushButton *btnHmiTestStop = nullptr;
+    QTextEdit *txtHmiTestLog = nullptr;
     QProcess *hmiTestProcess = nullptr;
     QByteArray hmiTestOutput;
     QPushButton *btnGitExeReminderCheckNow = nullptr;
@@ -544,6 +592,18 @@ private:
     QLineEdit *txtScpPassword;
     QPushButton *btnScpTransfer;
     QPushButton *btnScpUseBackup = nullptr;
+    QPushButton *btnScpRunRemote = nullptr;
+    QPushButton *btnScpOpenRunLogs = nullptr;
+    QProcess *remoteRunProcess = nullptr;
+    QFile *remoteRunLogFile = nullptr;
+    QString remoteRunLogPath;
+    QString remoteRunExecutable;
+    QString remoteRunTargetIp;
+    QString remoteRunPassword;
+    QByteArray remoteRunPendingBytes;
+    bool remoteRunStopRequested = false;
+    // 最近一次成功传输到目标设备的可执行文件名，供「运行远程进程」使用
+    QString lastTransferredExecutable;
     QPushButton *btnRebootTarget;
     QPushButton *btnMonitorUsage;
     QLineEdit *txtMonitorProcess;
@@ -719,6 +779,14 @@ private:
     void startScpStopAndUpload(const QString &repoDir, const QString &targetIp,
                                const QString &password, const QString &fileName,
                                const QString &latestFile);
+    /** 把远程运行输出按纯文本追加到 Git 输出面板（保留缩进，不做 HTML 解析）。 */
+    void appendRemoteRunText(const QString &text);
+    /** 汇总远程运行字节流：按行解码显示，flushAll 为 true 时输出剩余半行。 */
+    void handleRemoteRunBytes(const QByteArray &data, bool flushAll);
+    /** 远程运行结束/启动失败后的收尾：关闭日志、还原按钮、打印摘要。 */
+    void finalizeRemoteRun(int exitCode, QProcess::ExitStatus status, const QString &note);
+    /** 本机保存远程运行输出的目录（remote_run_logs）。 */
+    QString remoteRunLogDir() const;
     /** Build Git console + repo snapshot for DeepSeek “what next” help. */
     QString collectGitHelpContextForAi(const QString &workDir) const;
     void setGitAiCommitBusy(bool busy);
@@ -748,7 +816,9 @@ private:
     void saveGitNetworkSettings();
     void loadHmiTestSettings();
     void saveHmiTestSettings();
+    void appendHmiTestLogHtml(const QString &html);
     void flushHmiTestLog(int exitCode, QProcess::ExitStatus status);
+    void showHmiTestPage();
     void refreshGitPendingStatusBar();
     void setGitPendingAlertActive(bool active);
     void applyGitPendingBlinkStyle();
@@ -818,6 +888,9 @@ private:
     QString translateGoalTitleToEnglish(const QString &title);
     QString chineseTitleToPinyinSlug(const QString &title);
     QString slugifyBranchName(const QString &text) const;
+    QString branchSlugFromTranslation(const QString &translated) const;
+    void startAsyncGoalBranchTranslation(QObject *guard, const QString &title,
+                                         QLineEdit *txtBranch, QLabel *statusLabel);
     bool splitGoalBranchCategory(const QString &fullBranch, QString &category, QString &namePart) const;
     QString buildGoalBranchName(const QString &category, const QString &namePart) const;
     QString suggestBranchNameFromTitle(const QString &title);
@@ -827,6 +900,16 @@ private:
     QString detectDefaultMainBranch(const QString &repoDir,
                                     const QStringList &branchHints = QStringList()) const;
     QString resolveGitMainBranch(const QString &repoDir) const;
+    /** Short hashes among the newest `limit` commits of `logRef` that are NOT reachable
+     *  from the main branch (local `<main>` and `origin/<main>` taken together).
+     *  Empty logRef = HEAD. `ok` reports whether git actually answered, so callers can
+     *  tell "none differ" from "main branch ref not found". */
+    QStringList gitCommitsNotOnMainBranch(const QString &repoDir, const QString &logRef,
+                                          const QString &mainBranch, int limit,
+                                          bool *ok = nullptr) const;
+    /** Raw "hash - date : subject (author)" text of a history entry, free of any
+     *  display-only decoration (◆ marker etc.). */
+    QString gitHistoryEntryText(int index) const;
     void syncGitMainBranchSetting(const QString &repoDir);
     void activateGitRepo(const QString &repoDir, bool fetchRemote = false);
     void deferredGitRepoInit();
@@ -854,6 +937,9 @@ private:
     void appendGitGoalTableRow(const QString &repoDir, const GitWorkGoal &g,
                                const QList<GitWorkGoal> &allGoals, int depth,
                                bool hasChildren, bool childrenCollapsed);
+    void installGitGoalCellContextMenuForwarder(QWidget *widget);
+    void switchGitGoalTargetBranchFromRow(int row);
+    void copyGitGoalSelection();
     enum class GitGoalBranchHighlight {
         None,
         CurrentBranch,
@@ -927,6 +1013,7 @@ private:
     void onSimAddCyclicTimerClicked();
     void onSimRemoveCyclicTimerClicked();
     void onSimToggleWaveChannelClicked();
+    void onSimWaveChannelContextMenu(const QPoint &pos);
     void onSimWaveTypeChanged(const QString &type); // 新增
     void onSimStopAllWaveformsClicked(); // 新增
     void onSimTimerTick();

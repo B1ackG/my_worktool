@@ -1,4 +1,6 @@
 #include "mainwindow.h"
+#include "appstyle.h"
+#include "numericexpr.h"
 #include "cursorskillsdialog.h"
 #include "deepseekclient.h"
 #include "gitstageguard.h"
@@ -23,6 +25,7 @@
 #endif
 #include <QMessageBox>
 #include <QCloseEvent>
+#include <QFontMetrics>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QAbstractItemView>
@@ -48,13 +51,15 @@
 #include <QDir>
 #include <QDirIterator>
 #include <QTextStream>
-#include <QTextStream>
+#include <QTextCharFormat>
 #include <QDesktopServices>
 #include <QUrl>
 #include <QMenu>
 #include <QAction>
 #include <QClipboard>
 #include <QGuiApplication>
+#include <QScreen>
+#include <QLayout>
 #include <QSessionManager>
 #include <QNetworkInterface>
 #include <QDateEdit>
@@ -68,7 +73,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QUrlQuery>
-#include <QEventLoop>
+#include <QPointer>
 #include <QRadioButton>
 #include <QButtonGroup>
 #include <functional>
@@ -78,6 +83,7 @@
 #include <QPainterPath>
 #include <QtMath>
 #include <QProgressBar>
+#include <QStyledItemDelegate>
 #include <QStatusBar>
 #include <QStandardPaths>
 #include <QLibraryInfo>
@@ -99,8 +105,124 @@ namespace {
 
 constexpr int kGitGoalLinesPerStar = 5000;
 constexpr int kGitGoalMaxAutoStars = 10;
-constexpr int kWaveChannelActionColumn = 0;
-constexpr int kWaveChannelDescriptionColumn = 1;
+constexpr int kWaveChannelDescriptionColumn = 0;
+constexpr int kWaveChannelStatusColumn = 1;
+constexpr int kWaveChannelColumnCount = 2;
+
+enum GitGoalCol {
+    GitGoalColTree = 0,
+    GitGoalColTitle,
+    GitGoalColStatus,
+    GitGoalColStart,
+    GitGoalColPlanEnd,
+    GitGoalColActual,
+    GitGoalColBranch,
+    GitGoalColRemark,
+    GitGoalColCount
+};
+
+bool gitGoalTitleHasCjk(const QString &title)
+{
+    for (const QChar &c : title) {
+        const QChar::Script script = c.script();
+        if (script == QChar::Script_Han
+            || script == QChar::Script_Hiragana
+            || script == QChar::Script_Katakana) {
+            return true;
+        }
+    }
+    return false;
+}
+
+class GitGoalTitleDelegate : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    static constexpr int kDepthRole = Qt::UserRole + 1;
+    static constexpr int kIndentPx = 18;
+
+    void paint(QPainter *painter, const QStyleOptionViewItem &option,
+               const QModelIndex &index) const override
+    {
+        QStyleOptionViewItem opt(option);
+        initStyleOption(&opt, index);
+        if (const QWidget *w = option.widget) {
+            w->style()->drawPrimitive(QStyle::PE_PanelItemViewItem, &opt, painter, w);
+        }
+
+        const int pad = qMax(0, index.data(kDepthRole).toInt()) * kIndentPx;
+        const QRect textRect = opt.rect.adjusted(pad + 6, 0, -6, 0);
+        const QPalette::ColorRole role = (opt.state & QStyle::State_Selected)
+                                             ? QPalette::HighlightedText
+                                             : QPalette::Text;
+        const QString elided = opt.fontMetrics.elidedText(opt.text, Qt::ElideRight, textRect.width());
+        painter->save();
+        painter->setFont(opt.font);
+        painter->setPen(opt.palette.color(role));
+        painter->drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft, elided);
+        painter->restore();
+    }
+
+    QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override
+    {
+        QSize sz = QStyledItemDelegate::sizeHint(option, index);
+        sz.rwidth() += qMax(0, index.data(kDepthRole).toInt()) * kIndentPx;
+        return sz;
+    }
+};
+
+QString gitGoalIdFromRow(const QTableWidget *table, int row)
+{
+    if (!table || row < 0) {
+        return {};
+    }
+    const QTableWidgetItem *item = table->item(row, GitGoalColTitle);
+    return item ? item->data(Qt::UserRole).toString() : QString();
+}
+
+void applyGitGoalCompletedStyle(QTableWidgetItem *item, bool completed)
+{
+    if (!item || !completed) {
+        return;
+    }
+    QFont font = item->font();
+    font.setStrikeOut(true);
+    item->setFont(font);
+    item->setForeground(QBrush(QColor(QStringLiteral("#8e8e93"))));
+}
+
+QTableWidgetItem *makeGitGoalItem(const QString &text, bool completed,
+                                  Qt::Alignment align = Qt::AlignVCenter | Qt::AlignLeft)
+{
+    auto *item = new QTableWidgetItem(text);
+    item->setTextAlignment(align);
+    item->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled);
+    applyGitGoalCompletedStyle(item, completed);
+    return item;
+}
+
+void configureGitGoalsTable(QTableWidget *table)
+{
+    if (!table) {
+        return;
+    }
+    QHeaderView *header = table->horizontalHeader();
+    header->setHighlightSections(false);
+    header->setStretchLastSection(false);
+    header->setMinimumSectionSize(AppStyle::scaled(24));
+    header->setSectionResizeMode(GitGoalColTree, QHeaderView::Fixed);
+    header->setSectionResizeMode(GitGoalColTitle, QHeaderView::Stretch);
+    header->setSectionResizeMode(GitGoalColStatus, QHeaderView::Fixed);
+    header->setSectionResizeMode(GitGoalColStart, QHeaderView::ResizeToContents);
+    header->setSectionResizeMode(GitGoalColPlanEnd, QHeaderView::ResizeToContents);
+    header->setSectionResizeMode(GitGoalColActual, QHeaderView::ResizeToContents);
+    header->setSectionResizeMode(GitGoalColBranch, QHeaderView::Interactive);
+    header->setSectionResizeMode(GitGoalColRemark, QHeaderView::Stretch);
+    table->setColumnWidth(GitGoalColTree, AppStyle::scaled(28));
+    table->setColumnWidth(GitGoalColStatus, AppStyle::scaled(120));
+    if (table->columnWidth(GitGoalColBranch) < AppStyle::scaled(90)) {
+        table->setColumnWidth(GitGoalColBranch, AppStyle::scaled(110));
+    }
+}
 
 bool isKnownGitSubcommand(const QString &token)
 {
@@ -828,8 +950,8 @@ MainWindow::MainWindow(QWidget *parent)
     , float64WordOrder(Float64WordOrder::GHEF_CDAB)
 {
     setWindowTitle(QStringLiteral("李晨阳的linux工作助手"));
-    resize(1280, 780);
-    setMinimumSize(960, 600);
+    // 初始窗口尺寸在界面构建完成后按屏幕可用区域与内容最小尺寸计算，
+    // 见构造函数末尾的 applyInitialWindowGeometry()。
 
     // Initialize Objects
     tcpSocket = new QTcpSocket(this);
@@ -856,6 +978,12 @@ MainWindow::MainWindow(QWidget *parent)
     tcpServer = new QTcpServer(this);
     tcpAssistantSocket = nullptr; // Initialize in connect/onNewConnection
     tcpCyclicTimer = new QTimer(this);
+
+    // 控件等比缩放：窗口停止变化后再统一应用，避免拖动时反复重排
+    uiScaleTimer = new QTimer(this);
+    uiScaleTimer->setSingleShot(true);
+    uiScaleTimer->setInterval(160);
+    connect(uiScaleTimer, &QTimer::timeout, this, &MainWindow::applyAdaptiveUiScale);
 
     // Create UI
     createWidgets();
@@ -885,7 +1013,7 @@ MainWindow::MainWindow(QWidget *parent)
     connect(simMainDevice, &ModbusSlave::clientConnected, this, [this](){
         int count = simMainDevice->clientCount();
         lblSimMainStatus->setText(QString("在线(%1)").arg(count));
-        lblSimMainStatus->setStyleSheet("color: green; font-weight: bold;"); 
+        AppStyle::setTextTone(lblSimMainStatus, AppStyle::Green); 
     });
     connect(simMainDevice, &ModbusSlave::clientDisconnected, this, [this](){
         int count = simMainDevice->clientCount();
@@ -893,14 +1021,14 @@ MainWindow::MainWindow(QWidget *parent)
             lblSimMainStatus->setText(QString("在线(%1)").arg(count));
         } else {
             lblSimMainStatus->setText("离线");
-            lblSimMainStatus->setStyleSheet("color: red; font-weight: bold;");
+            AppStyle::setTextTone(lblSimMainStatus, AppStyle::Red);
         }
     });
 
     connect(simAGVDevice, &ModbusSlave::clientConnected, this, [this](){
         int count = simAGVDevice->clientCount();
         lblSimAGVStatus->setText(QString("在线(%1)").arg(count));
-        lblSimAGVStatus->setStyleSheet("color: green; font-weight: bold;");
+        AppStyle::setTextTone(lblSimAGVStatus, AppStyle::Green);
     });
     connect(simAGVDevice, &ModbusSlave::clientDisconnected, this, [this](){
         int count = simAGVDevice->clientCount();
@@ -908,7 +1036,7 @@ MainWindow::MainWindow(QWidget *parent)
             lblSimAGVStatus->setText(QString("在线(%1)").arg(count));
         } else {
             lblSimAGVStatus->setText("离线");
-            lblSimAGVStatus->setStyleSheet("color: red; font-weight: bold;");
+            AppStyle::setTextTone(lblSimAGVStatus, AppStyle::Red);
         }
     });
 
@@ -945,18 +1073,129 @@ MainWindow::MainWindow(QWidget *parent)
     // initial buttons: start enabled, stop disabled
     btnSimStartMain->setEnabled(true);
     btnSimStopMain->setEnabled(false);
-    lblSimMainStatus->setText("离线"); lblSimMainStatus->setStyleSheet("color: red; font-weight: bold;");
+    lblSimMainStatus->setText("离线"); AppStyle::setTextTone(lblSimMainStatus, AppStyle::Red);
     btnSimStartAGV->setEnabled(true);
     btnSimStopAGV->setEnabled(false);
-    lblSimAGVStatus->setText("离线"); lblSimAGVStatus->setStyleSheet("color: red; font-weight: bold;");
+    lblSimAGVStatus->setText("离线"); AppStyle::setTextTone(lblSimAGVStatus, AppStyle::Red);
 
     // 恢复场景中的波形通道状态，并按需启动采样定时器
     refreshWaveChannelsTable();
     updateSimTickTimerState();
+
+    applyInitialWindowGeometry();
+}
+
+void MainWindow::applyInitialWindowGeometry()
+{
+    // 布局需要先算一次，否则最小尺寸还是初始值
+    if (QLayout *lay = layout())
+        lay->activate();
+    ensurePolished();
+
+    QScreen *scr = screen();
+    if (!scr)
+        scr = QGuiApplication::primaryScreen();
+    const QRect avail = scr ? scr->availableGeometry() : QRect(0, 0, 1480, 920);
+
+    // 界面会随窗口等比缩放，这里只保留一个「缩到 0.75 倍仍能看」的下限。
+    // 不再把内容最小尺寸当成窗口下限，否则窗口只能放大、永远缩不下去。
+    QSize minFloor(1000, 700);
+    minFloor = minFloor.boundedTo(QSize(qMax(800, avail.width() - 24),
+                                        qMax(600, avail.height() - 48)));
+    setMinimumSize(minFloor);
+
+    // 常态窗口：够用的设计尺寸，且不超过屏幕可用区域
+    const QSize maxFit(qMax(640, avail.width() - 48), qMax(480, avail.height() - 80));
+    QSize target(1480, 920);
+    target = target.expandedTo(minimumSize());
+    if (target.width() > maxFit.width() || target.height() > maxFit.height())
+        target = target.boundedTo(maxFit).expandedTo(minimumSize());
+
+    resize(target);
+    move(avail.center() - QPoint(target.width() / 2, target.height() / 2));
+
+    applyAdaptiveUiScale();
+}
+
+void MainWindow::resizeEvent(QResizeEvent *event)
+{
+    QMainWindow::resizeEvent(event);
+    if (uiScaleTimer)
+        uiScaleTimer->start();
+}
+
+void MainWindow::applyAdaptiveUiScale()
+{
+    // 以设计稿 1480x920 为 1.0，取宽高里更吃紧的一边，保证内容始终放得下。
+    const qreal widthScale = width() / AppStyle::kDesignWidth;
+    const qreal heightScale = height() / AppStyle::kDesignHeight;
+    const qreal targetScale = qBound(AppStyle::kMinUiScale,
+                                     qMin(widthScale, heightScale),
+                                     AppStyle::kMaxUiScale);
+    AppStyle::setUiScale(targetScale);
+    updateScaledMetrics(AppStyle::uiScale());
+}
+
+void MainWindow::updateScaledMetrics(qreal scale)
+{
+    // 这几个是代码里写死的像素宽度，不跟着样式表缩放就会在窄窗口里挤掉内容。
+    if (navWidget)
+        navWidget->setFixedWidth(qRound(168 * scale));
+    if (cmbIP)
+        cmbIP->setMinimumWidth(qRound(150 * scale));
+
+    if (QWidget *host = findChild<QWidget *>(QStringLiteral("contentHost"))) {
+        if (QLayout *lay = host->layout()) {
+            lay->setContentsMargins(qRound(16 * scale), qRound(14 * scale),
+                                    qRound(16 * scale), qRound(14 * scale));
+        }
+    }
+
+    if (QWidget *simLeft = findChild<QWidget *>(QStringLiteral("simLeftPanel")))
+        simLeft->setFixedWidth(qRound(420 * scale));
+
+    // 寄存器表的列宽/行高是像素值，不会跟着样式表走：
+    // 按住设计稿宽度等比换算，放大后文字才不会被裁掉。
+    const int rowHeight = QFontMetrics(qApp->font()).height() + 2 * AppStyle::scaled(3) + 2;
+    const QList<QTableWidget *> tables = findChildren<QTableWidget *>();
+    for (QTableWidget *table : tables) {
+        const QVariant baseVar = table->property("uiBaseColWidths");
+        if (!baseVar.isValid())
+            continue; // 其余表格的列宽由内容/用户拖动决定，不参与缩放
+        const QList<int> baseWidths = baseVar.value<QList<int>>();
+        for (int col = 0; col < qMin(baseWidths.size(), table->columnCount()); ++col) {
+            if (table->horizontalHeader()->sectionResizeMode(col) == QHeaderView::Interactive)
+                table->setColumnWidth(col, qMax(24, qRound(baseWidths.at(col) * scale)));
+        }
+        table->verticalHeader()->setDefaultSectionSize(rowHeight);
+        table->doItemsLayout();
+    }
+
+    if (tblGitGoals) {
+        configureGitGoalsTable(tblGitGoals);
+        tblGitGoals->verticalHeader()->setDefaultSectionSize(rowHeight);
+    }
 }
 
 MainWindow::~MainWindow()
 {
+    // 退出前收好远程运行会话，避免日志残缺、ssh 子进程残留。
+    if (remoteRunProcess && remoteRunProcess->state() != QProcess::NotRunning) {
+        remoteRunProcess->terminate();
+        if (!remoteRunProcess->waitForFinished(1500)) {
+            remoteRunProcess->kill();
+            remoteRunProcess->waitForFinished(500);
+        }
+    }
+    if (remoteRunLogFile) {
+        if (remoteRunLogFile->isOpen()) {
+            remoteRunLogFile->write(QStringLiteral("\n# 客户端退出，日志结束\n").toUtf8());
+            remoteRunLogFile->close();
+        }
+        delete remoteRunLogFile;
+        remoteRunLogFile = nullptr;
+    }
+
     saveRegisterTables();
     saveSimHeartbeatSettings();
     saveAutoScene(); // 自动保存所有寄存器设置、格式和波形
@@ -972,6 +1211,7 @@ void MainWindow::createWidgets()
 {
     // --- Navigation ---
     navWidget = new QListWidget();
+    navWidget->setObjectName(QStringLiteral("navWidget"));
     navWidget->addItem(QStringLiteral("Modbus TCP"));
     navWidget->addItem(QStringLiteral("串口调试"));
     navWidget->addItem(QStringLiteral("Git 工作流"));
@@ -980,28 +1220,30 @@ void MainWindow::createWidgets()
     navWidget->addItem(QStringLiteral("性能监控"));
     navWidget->addItem(QStringLiteral("快捷助手"));
     navWidget->addItem(QStringLiteral("生活办公"));
+    navWidget->addItem(QStringLiteral("180 无PLC测试"));
     navWidget->setFixedWidth(168);
     navWidget->setFocusPolicy(Qt::NoFocus);
     navWidget->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     navWidget->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     navWidget->setStyleSheet(QStringLiteral(
         "QListWidget {"
-        "  background: #1f2a37;"
+        "  background: #f2f2f7;"
         "  border: none;"
+        "  border-right: 1px solid #e4e4e9;"
         "  outline: 0;"
-        "  padding: 8px 0;"
-        "  color: #c5d0db;"
+        "  padding: 10px 8px;"
+        "  color: #3a3a3c;"
         "}"
         "QListWidget::item {"
-        "  height: 44px;"
-        "  margin: 2px 8px;"
+        "  height: 36px;"
+        "  margin: 1px 0;"
         "  padding-left: 12px;"
-        "  border-radius: 6px;"
+        "  border-radius: 8px;"
         "  font-size: 13px;"
         "}"
-        "QListWidget::item:hover { background: #2a3747; color: #ffffff; }"
+        "QListWidget::item:hover { background: #e6e6ec; color: #1d1d1f; }"
         "QListWidget::item:selected {"
-        "  background: #2f6fed;"
+        "  background: #007aff;"
         "  color: #ffffff;"
         "  font-weight: 600;"
         "}"));
@@ -1017,31 +1259,31 @@ void MainWindow::createWidgets()
     lblPort = new QLabel("端口:");
     txtPort = new QLineEdit("502");
     txtPort->setValidator(new QIntValidator(1, 65535, this));
-    txtPort->setMaximumWidth(60);
+    txtPort->setMaximumWidth(68);
 
     lblSlaveID = new QLabel("从站ID:");
     txtSlaveID = new QLineEdit("1");
     txtSlaveID->setValidator(new QIntValidator(1, 247, this));
-    txtSlaveID->setMaximumWidth(40);
+    txtSlaveID->setMaximumWidth(48);
 
     lblTimeout = new QLabel("超时(ms):");
     spinTimeout = new QSpinBox();
     spinTimeout->setRange(100, 10000);
     spinTimeout->setValue(3000);
-    spinTimeout->setMaximumWidth(80);
+    spinTimeout->setMaximumWidth(92);
 
     lblRetries = new QLabel("重试:");
     spinRetries = new QSpinBox();
     spinRetries->setRange(0, 10);
     spinRetries->setValue(3);
-    spinRetries->setMaximumWidth(50);
+    spinRetries->setMaximumWidth(66);
 
     lblStatus = new QLabel("状态:");
     lblStatusText = new QLabel("未连接");
-    lblStatusText->setStyleSheet("color: red; font-weight: bold;");
+    AppStyle::setTextTone(lblStatusText, AppStyle::Red);
 
     btnConnect = new QPushButton("连接");
-    btnConnect->setStyleSheet("font-weight: bold; background-color: #e6f3ff;");
+    AppStyle::primary(btnConnect);
     btnDisconnect = new QPushButton("断开");
     btnDisconnect->setEnabled(false);
 
@@ -1151,8 +1393,9 @@ void MainWindow::createWidgets()
     btnSerialOpen = new QPushButton("打开串口");
     btnSerialClose = new QPushButton("关闭串口");
     btnSerialClose->setEnabled(false);
+    AppStyle::primary(btnSerialOpen);
     lblSerialStatus = new QLabel("串口关闭");
-    lblSerialStatus->setStyleSheet("color: red; font-weight: bold;");
+    AppStyle::setTextTone(lblSerialStatus, AppStyle::Red);
 
     chkHexSend = new QCheckBox("Hex发送");
     chkHexDisplay = new QCheckBox("Hex显示");
@@ -1164,6 +1407,7 @@ void MainWindow::createWidgets()
     txtSerialSend->setMaximumHeight(100);
     
     btnSerialSend = new QPushButton("发送");
+    AppStyle::primary(btnSerialSend);
     btnSerialClearRecv = new QPushButton("清空接收");
     
     refreshSerialPorts();
@@ -1181,10 +1425,11 @@ void MainWindow::createWidgets()
     txtTcpRemotePort->setValidator(new QIntValidator(1, 65535, this));
     
     btnTcpConnect = new QPushButton("监听"); // For Server
+    AppStyle::primary(btnTcpConnect);
     btnTcpDisconnect = new QPushButton("停止");
     btnTcpDisconnect->setEnabled(false);
     lblTcpStatus = new QLabel("未运行");
-    lblTcpStatus->setStyleSheet("color: red; font-weight: bold;");
+    AppStyle::setTextTone(lblTcpStatus, AppStyle::Red);
     
     txtTcpRecv = new QTextEdit();
     txtTcpRecv->setReadOnly(true);
@@ -1199,6 +1444,7 @@ void MainWindow::createWidgets()
     spinTcpInterval->setValue(1000);
     
     btnTcpSend = new QPushButton("发送");
+    AppStyle::primary(btnTcpSend);
     btnTcpClearRecv = new QPushButton("清空接收");
 
     // --- Page 3: Git Widgets ---
@@ -1229,32 +1475,37 @@ void MainWindow::createWidgets()
     txtGitRepoAlias->setToolTip(QStringLiteral("该仓库在日报提交前缀中显示的中文名"));
 
     tblGitGoals = new QTableWidget();
-    tblGitGoals->setColumnCount(10);
+    tblGitGoals->setColumnCount(GitGoalColCount);
     tblGitGoals->setHorizontalHeaderLabels(
-        QStringList() << "" << "目标" << "进度" << "难度" << "父目标" << "开始日期" << "计划结束"
-                      << "实际完成" << "分支" << "备注");
-    tblGitGoals->setColumnWidth(0, 32);
-    tblGitGoals->horizontalHeader()->setStretchLastSection(true);
+        QStringList() << QString() << QStringLiteral("目标") << QStringLiteral("进度")
+                      << QStringLiteral("开始") << QStringLiteral("计划结束")
+                      << QStringLiteral("完成") << QStringLiteral("分支") << QStringLiteral("备注"));
+    if (QTableWidgetItem *statusHeader = tblGitGoals->horizontalHeaderItem(GitGoalColStatus)) {
+        statusHeader->setToolTip(QStringLiteral("根目标显示综合进度，子目标显示星级难度"));
+    }
     tblGitGoals->setSelectionBehavior(QAbstractItemView::SelectRows);
     tblGitGoals->setSelectionMode(QAbstractItemView::SingleSelection);
     tblGitGoals->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    tblGitGoals->setAlternatingRowColors(true);
+    tblGitGoals->setShowGrid(false);
+    tblGitGoals->setWordWrap(false);
+    tblGitGoals->setTextElideMode(Qt::ElideRight);
+    tblGitGoals->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    tblGitGoals->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     tblGitGoals->verticalHeader()->setVisible(false);
-    tblGitGoals->setMinimumHeight(180);
+    tblGitGoals->verticalHeader()->setDefaultSectionSize(AppStyle::scaled(28));
+    tblGitGoals->setMinimumHeight(280);
     tblGitGoals->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-    tblGitGoals->setToolTip(QStringLiteral("双击行可将目标分支下拉框切换到该目标绑定的分支"));
-
-    btnGitGoalAdd = new QPushButton("添加目标");
-    btnGitGoalEdit = new QPushButton("编辑目标");
-    btnGitGoalDelete = new QPushButton("删除目标");
-    btnGitGoalStart = new QPushButton("目标开始");
-    btnGitGoalStart->setToolTip("记录开始日期并补齐上级未填写的开始日期；可翻译分支名并选择是否创建 Git 分支");
-    btnGitGoalStart->setStyleSheet("background-color: #c8e6c9; font-weight: bold;");
+    tblGitGoals->setToolTip(QStringLiteral("双击编辑目标；右键打开菜单"));
+    tblGitGoals->setContextMenuPolicy(Qt::CustomContextMenu);
+    tblGitGoals->setItemDelegateForColumn(GitGoalColTitle, new GitGoalTitleDelegate(tblGitGoals));
+    configureGitGoalsTable(tblGitGoals);
 
     lblGitCurrentBranch = new QLabel(QStringLiteral("(未知)"));
     lblGitCurrentBranch->setStyleSheet(QStringLiteral("font-weight: bold;"));
     lblGitCurrentBranch->setMinimumWidth(120);
     lblGitMainAheadHint = new QLabel();
-    lblGitMainAheadHint->setStyleSheet(QStringLiteral("color: #e65100; font-weight: bold;"));
+    AppStyle::setTextTone(lblGitMainAheadHint, AppStyle::Orange);
 
     cmbGitBranches = new QComboBox();
     cmbGitBranches->setToolTip(
@@ -1269,7 +1520,7 @@ void MainWindow::createWidgets()
     btnGitQuickBranchSwitch->setToolTip(
         QStringLiteral("可搜索本地/远程分支并一键切换；远程分支会自动跟踪签出。"
                        "目标下拉框用于 merge/rebase/删除，双击也可切换。"));
-    btnGitQuickBranchSwitch->setStyleSheet(QStringLiteral("background-color: #e8eaf6; font-weight: bold;"));
+    AppStyle::tint(btnGitQuickBranchSwitch, AppStyle::Blue);
     btnGitCreateBranch = new QPushButton("创建分支");
     btnGitDeleteBranch = new QPushButton("删除分支");
     
@@ -1278,11 +1529,11 @@ void MainWindow::createWidgets()
     btnGitAiCommitMsg = new QPushButton(QStringLiteral("AI 整理提交说明"));
     btnGitAiCommitMsg->setToolTip(
         QStringLiteral("用 DeepSeek 根据未提交改动生成提交说明（按对外汇报表述准则），填入输入框；可选择是否立即暂存并提交"));
-    btnGitAiCommitMsg->setStyleSheet(QStringLiteral("background-color: #e8f5e9; font-weight: bold;"));
+    AppStyle::tint(btnGitAiCommitMsg, AppStyle::Purple);
     btnGitAskDeepSeek = new QPushButton(QStringLiteral("不懂，问 DeepSeek"));
     btnGitAskDeepSeek->setToolTip(
         QStringLiteral("把下方 Git 输出发给 DeepSeek，用通俗中文解释发生了什么，并告诉你接下来该怎么做"));
-    btnGitAskDeepSeek->setStyleSheet(QStringLiteral("background-color: #fff3e0; font-weight: bold;"));
+    AppStyle::tint(btnGitAskDeepSeek, AppStyle::Orange);
 
     cmbGitRemote = new QComboBox();
     cmbGitRemote->addItem("GitHub");
@@ -1292,13 +1543,13 @@ void MainWindow::createWidgets()
     btnGitCommit = new QPushButton(QStringLiteral("暂存并提交"));
     btnGitCommit->setToolTip(
         QStringLiteral("有未暂存改动时先打开审查对话框，确认后再 commit；已全部暂存则直接提交。"));
-    btnGitCommit->setStyleSheet(QStringLiteral("background-color: #e8f5e9; font-weight: bold;"));
+    AppStyle::tint(btnGitCommit, AppStyle::Green);
     btnGitPush = new QPushButton("git push (推送)");
     btnGitSmartSync = new QPushButton(QStringLiteral("智能同步"));
     btnGitSmartSync->setToolTip(
         QStringLiteral("日常跟远程对齐：有本地修改时先 stash，再 pull --rebase，然后 stash pop，最后 push。"
                        "成功只写日志；失败时弹窗。用于处理偏离分支 / non-fast-forward。"));
-    btnGitSmartSync->setStyleSheet(QStringLiteral("background-color: #c8e6c9; font-weight: bold;"));
+    AppStyle::tint(btnGitSmartSync, AppStyle::Green);
     btnGitStatus = new QPushButton("git status (状态)");
     btnGitDiff = new QPushButton("git diff (差异)");
     btnGitDiff->setToolTip("显示工作区与暂存区的差异");
@@ -1334,7 +1585,7 @@ void MainWindow::createWidgets()
     btnGitCancelNetwork->setToolTip(QStringLiteral("中断当前进行中的 git 远程通讯（fetch/pull/push）"));
     btnGitStash = new QPushButton(QStringLiteral("Stash 操作 ▾"));
     btnGitStash->setToolTip(QStringLiteral("储藏 / 恢复 / 列出所有储藏"));
-    btnGitStash->setStyleSheet(QStringLiteral("background-color: #f3e5f5; font-weight: bold;"));
+    AppStyle::tint(btnGitStash, AppStyle::Purple);
     {
         auto *stashMenu = new QMenu(btnGitStash);
         stashMenu->addAction(QStringLiteral("储藏（带时间戳）"), this, &MainWindow::onGitStashClicked);
@@ -1376,7 +1627,7 @@ void MainWindow::createWidgets()
     }
     btnGitAutoDiffReminder = new QPushButton(QStringLiteral("开启可执行文件提醒"));
     btnGitAutoDiffReminder->setCheckable(true);
-    btnGitAutoDiffReminder->setStyleSheet("background-color: #fff3cd; font-weight: bold;");
+    AppStyle::tint(btnGitAutoDiffReminder, AppStyle::Orange);
     btnGitAutoDiffReminder->setToolTip(
         QStringLiteral("定时检查记忆列表中所有仓库的最新可执行文件是否相对基线有更新，有则提醒"));
     cmbHmiTestLayer = new QComboBox();
@@ -1390,15 +1641,15 @@ void MainWindow::createWidgets()
     txtHmiTestBackend = new QLineEdit(QStringLiteral("/home/l/work/180/libmodbus_backend.so"));
     txtHmiTestBackend->setToolTip(QStringLiteral("MODBUS_BACKEND_LIB。文件不存在时集成层会直接失败。"));
     btnHmiTestRun = new QPushButton(QStringLiteral("一键运行无 PLC 测试"));
-    btnHmiTestRun->setStyleSheet(QStringLiteral("background-color: #c8e6c9; font-weight: bold;"));
+    AppStyle::tint(btnHmiTestRun, AppStyle::Green);
     btnHmiTestRun->setToolTip(
-        QStringLiteral("不连接真实 PLC，不打开 180 主界面。跑完后把完整日志写到下方 Git 日志，并保存到工程 build-tests/last-run.log。"));
+        QStringLiteral("不连接真实 PLC，不打开 180 主界面。跑完后把完整日志写到本页输出，并保存到工程 build-tests/last-run.log。"));
     btnHmiTestStop = new QPushButton(QStringLiteral("停止测试"));
     btnHmiTestStop->setEnabled(false);
     btnGitExeReminderCheckNow = new QPushButton(QStringLiteral("立即检查"));
     btnGitExeReminderCheckNow->setToolTip(QStringLiteral("立刻扫描全部记忆仓库的可执行文件更新（不必等间隔）"));
     btnWinDeploy = new QPushButton(QStringLiteral("打包 Windows 目录"));
-    btnWinDeploy->setStyleSheet(QStringLiteral("background-color: #e3f2fd; font-weight: bold;"));
+    AppStyle::tint(btnWinDeploy, AppStyle::Blue);
     btnWinDeploy->setToolTip(
         QStringLiteral("对选中工程运行 windeployqt，生成可整夹拷到工控机的目录（不负责编译）"));
 #ifndef Q_OS_WIN
@@ -1414,10 +1665,10 @@ void MainWindow::createWidgets()
     cmbGitHistory = new QComboBox();
     btnGitRefreshLog = new QPushButton("刷新历史");
     btnGitReset = new QPushButton("硬回退 (Reset)");
-    btnGitReset->setStyleSheet("color: red; font-weight: bold;");
+    AppStyle::danger(btnGitReset);
     
     btnGitSoftReset = new QPushButton("软回退 (SoftReset)");
-    btnGitSoftReset->setStyleSheet("color: #FF8C00; font-weight: bold;");
+    AppStyle::setTextTone(btnGitSoftReset, AppStyle::Orange);
     btnGitSoftReset->setToolTip("执行 git reset --soft HEAD^ (撤回最后一次提交，保留代码修改)");
 
     cmbScpTargetIp = new QComboBox();
@@ -1433,25 +1684,36 @@ void MainWindow::createWidgets()
     txtScpPassword->setEchoMode(QLineEdit::Normal);
     txtScpPassword->setToolTip(QStringLiteral("明文显示，按目标地址记忆"));
     btnScpTransfer = new QPushButton("搜索并传输(全目录层级)");
-    btnScpTransfer->setStyleSheet("background-color: #fce4ec; font-weight: bold;");
+    AppStyle::tint(btnScpTransfer, AppStyle::Blue);
 #ifdef Q_OS_WIN
     btnScpTransfer->setToolTip(
         QStringLiteral("在工程内查找最新的 Linux 可执行文件（ELF）或脚本并传到设备 /userfs/app。"
                        "找不到这类文件时才退回最新的 .exe。密码登录使用本机 OpenSSH。"));
 #endif
     btnScpUseBackup = new QPushButton(QStringLiteral("使用备份"));
-    btnScpUseBackup->setStyleSheet("background-color: #e8f5e9; font-weight: bold;");
+    AppStyle::tint(btnScpUseBackup, AppStyle::Green);
     btnScpUseBackup->setToolTip(
         QStringLiteral("从本机工程「备份」目录选择一份回传到设备，或收藏并重命名。"
                        "已收藏的备份不会被自动删除。"));
+    btnScpRunRemote = new QPushButton(QStringLiteral("运行远程进程"));
+    AppStyle::tint(btnScpRunRemote, AppStyle::Orange);
+    btnScpRunRemote->setToolTip(
+        QStringLiteral("在目标设备 /userfs/app 下运行最近一次传输过去的可执行文件，"
+                       "输出实时显示在下方 Git 输出并保存到本机 remote_run_logs。"
+                       "运行中再次点击可停止。"));
+    btnScpOpenRunLogs = new QPushButton(QStringLiteral("打开日志文件夹"));
+    AppStyle::tint(btnScpOpenRunLogs, AppStyle::Gray);
+    btnScpOpenRunLogs->setToolTip(
+        QStringLiteral("打开本机保存远程运行输出的 remote_run_logs 文件夹。"));
 
     btnRebootTarget = new QPushButton("重启目标");
-    btnRebootTarget->setStyleSheet("background-color: #ffccbc; font-weight: bold; color: #d84315;");
+    AppStyle::danger(btnRebootTarget);
 
     // --- Page 6: Performance Monitor Widgets ---
     btnTogglePerfMonitor = new QPushButton("开始监控本机性能");
     btnTogglePerfMonitor->setCheckable(true);
-    btnTogglePerfMonitor->setStyleSheet("font-weight: bold; min-height: 40px;");
+    AppStyle::primary(btnTogglePerfMonitor);
+    btnTogglePerfMonitor->setMinimumHeight(40);
     
     chartLocalCpu = new MonitorChart();
     chartLocalCpu->setMinimumHeight(200);
@@ -1459,9 +1721,9 @@ void MainWindow::createWidgets()
     chartLocalMem->setMinimumHeight(200);
     
     lblLocalCpu = new QLabel("CPU 使用率: 0%");
-    lblLocalCpu->setStyleSheet("font-size: 16px; font-weight: bold; color: #008080;");
+    lblLocalCpu->setStyleSheet("font-size: 15px; font-weight: 600; color: #007aff;");
     lblLocalMem = new QLabel("内存 使用率: 0%");
-    lblLocalMem->setStyleSheet("font-size: 16px; font-weight: bold; color: #008080;");
+    lblLocalMem->setStyleSheet("font-size: 15px; font-weight: 600; color: #007aff;");
     
     txtPerfLog = new QTextEdit();
     txtPerfLog->setReadOnly(true);
@@ -1598,23 +1860,29 @@ QWidget* MainWindow::createModbusPage()
     QGroupBox *grpMaps = new QGroupBox("地址映射表 (点击行自动填入地址)");
     QVBoxLayout *layMaps = new QVBoxLayout();
     
+    // 工具条分两行排布：窗口较窄时按钮与复选框不会被挤出可视区域
     QHBoxLayout *layMapBtns = new QHBoxLayout();
     layMapBtns->addWidget(btnSearchMap);
     layMapBtns->addWidget(btnExportRegisterMap);
     layMapBtns->addWidget(btnImportRegisterMap);
     layMapBtns->addWidget(btnImportStandardFile);
+    layMapBtns->addStretch();
+
+    QHBoxLayout *layMapOpts = new QHBoxLayout();
     chkAutoReadOnMapClick = new QCheckBox("点击自动读取");
     chkAutoWriteOnMapClick = new QCheckBox("点击自动写入");
-    layMapBtns->addWidget(chkAutoReadOnMapClick);
-    layMapBtns->addWidget(chkAutoWriteOnMapClick);
-    layMapBtns->addStretch();
-    
+    layMapOpts->addWidget(chkAutoReadOnMapClick);
+    layMapOpts->addWidget(chkAutoWriteOnMapClick);
+    layMapOpts->addStretch();
+
     layMaps->addLayout(layMapBtns);
+    layMaps->addLayout(layMapOpts);
     layMaps->addWidget(tabRegisterMaps);
     grpMaps->setLayout(layMaps);
     
     // Main Layout Assembly
-    mainPageLayout->addWidget(leftWidget, 2);
+    // 左右两侧等比分配：窗口变窄时地址映射表不会被挤到只剩一两列
+    mainPageLayout->addWidget(leftWidget, 1);
     mainPageLayout->addWidget(grpMaps, 1);
 
     return page;
@@ -1712,16 +1980,11 @@ QWidget* MainWindow::createGitPage()
     layout->addWidget(grpRepo);
 
     QGroupBox *grpGoals = new QGroupBox("工作目标（按当前仓库目录分开保存）");
+    grpGoals->setToolTip(QStringLiteral("双击编辑；右键添加、开始、删除或复制"));
     grpGoals->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    grpGoals->setMinimumHeight(340);
     QVBoxLayout *layGoals = new QVBoxLayout();
     layGoals->addWidget(tblGitGoals, 1);
-    QHBoxLayout *layGoalBtns = new QHBoxLayout();
-    layGoalBtns->addWidget(btnGitGoalAdd);
-    layGoalBtns->addWidget(btnGitGoalEdit);
-    layGoalBtns->addWidget(btnGitGoalDelete);
-    layGoalBtns->addWidget(btnGitGoalStart);
-    layGoalBtns->addStretch();
-    layGoals->addLayout(layGoalBtns);
     grpGoals->setLayout(layGoals);
     layout->addWidget(grpGoals, 1);
     
@@ -1785,51 +2048,6 @@ QWidget* MainWindow::createGitPage()
     layReminder->addStretch();
     layOps->addLayout(layReminder);
 
-    QGroupBox *grpHmiTest = new QGroupBox(QStringLiteral("180 无 PLC 测试"));
-    QGridLayout *layHmiTest = new QGridLayout();
-    layHmiTest->addWidget(new QLabel(QStringLiteral("层级:")), 0, 0);
-    layHmiTest->addWidget(cmbHmiTestLayer, 0, 1);
-    layHmiTest->addWidget(btnHmiTestRun, 0, 2);
-    layHmiTest->addWidget(btnHmiTestStop, 0, 3);
-    layHmiTest->addWidget(new QLabel(QStringLiteral("工程:")), 1, 0);
-    layHmiTest->addWidget(txtHmiTestRepo, 1, 1, 1, 2);
-    QPushButton *btnHmiRepo = new QPushButton(QStringLiteral("浏览"), this);
-    layHmiTest->addWidget(btnHmiRepo, 1, 3);
-    layHmiTest->addWidget(new QLabel(QStringLiteral("模拟器:")), 2, 0);
-    layHmiTest->addWidget(txtHmiTestSimRoot, 2, 1, 1, 2);
-    QPushButton *btnHmiSim = new QPushButton(QStringLiteral("浏览"), this);
-    layHmiTest->addWidget(btnHmiSim, 2, 3);
-    layHmiTest->addWidget(new QLabel(QStringLiteral("后端:")), 3, 0);
-    layHmiTest->addWidget(txtHmiTestBackend, 3, 1, 1, 2);
-    QPushButton *btnHmiBackend = new QPushButton(QStringLiteral("浏览"), this);
-    layHmiTest->addWidget(btnHmiBackend, 3, 3);
-    grpHmiTest->setLayout(layHmiTest);
-    layOps->addWidget(grpHmiTest);
-    connect(btnHmiRepo, &QPushButton::clicked, this, [this]() {
-        const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("选择 180 工程"),
-                                                              txtHmiTestRepo->text());
-        if (!dir.isEmpty()) {
-            txtHmiTestRepo->setText(dir);
-            saveHmiTestSettings();
-        }
-    });
-    connect(btnHmiSim, &QPushButton::clicked, this, [this]() {
-        const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("选择 ModbusSlave 目录"),
-                                                              txtHmiTestSimRoot->text());
-        if (!dir.isEmpty()) {
-            txtHmiTestSimRoot->setText(dir);
-            saveHmiTestSettings();
-        }
-    });
-    connect(btnHmiBackend, &QPushButton::clicked, this, [this]() {
-        const QString file = QFileDialog::getOpenFileName(this, QStringLiteral("选择 libmodbus_backend.so"),
-                                                          txtHmiTestBackend->text());
-        if (!file.isEmpty()) {
-            txtHmiTestBackend->setText(file);
-            saveHmiTestSettings();
-        }
-    });
-    
     // History Section
     QFrame *line = new QFrame();
     line->setFrameShape(QFrame::HLine);
@@ -1858,8 +2076,10 @@ QWidget* MainWindow::createGitPage()
 
     QHBoxLayout *layScpBtns = new QHBoxLayout();
     layScpBtns->addWidget(btnScpTransfer);
+    layScpBtns->addWidget(btnScpRunRemote);
     layScpBtns->addWidget(btnScpUseBackup);
     layScpBtns->addWidget(btnRebootTarget);
+    layScpBtns->addWidget(btnScpOpenRunLogs);
     layScpBtns->addStretch();
     layOps->addLayout(layScpBtns);
 
@@ -1987,9 +2207,86 @@ QWidget* MainWindow::createGitPage()
     gitSplitter->addWidget(grpLog);
     gitSplitter->setStretchFactor(0, 3);
     gitSplitter->setStretchFactor(1, 2);
-    gitSplitter->setSizes({420, 280});
+    gitSplitter->setSizes({560, 240});
 
     pageLayout->addWidget(gitSplitter, 1);
+    return page;
+}
+
+QWidget* MainWindow::createHmiTestPage()
+{
+    QWidget *page = new QWidget();
+    QVBoxLayout *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(10);
+
+    QLabel *header = new QLabel(QStringLiteral("180 无 PLC 测试"));
+    header->setStyleSheet(QStringLiteral("font-size: 17px; font-weight: 600; color: #1d1d1f;"));
+    layout->addWidget(header);
+
+    QLabel *hint = new QLabel(
+        QStringLiteral("不连接真实 PLC，也不打开 180 主界面。按层级跑 scripts/tests/run_tests.sh，"
+                       "完整日志显示在下方，并写入工程 build-tests/last-run.log。"));
+    hint->setWordWrap(true);
+    hint->setStyleSheet(QStringLiteral("color: #6e6e73; font-size: 12px;"));
+    layout->addWidget(hint);
+
+    QGroupBox *grpHmiTest = new QGroupBox(QStringLiteral("测试配置"));
+    QGridLayout *layHmiTest = new QGridLayout();
+    layHmiTest->addWidget(new QLabel(QStringLiteral("层级:")), 0, 0);
+    layHmiTest->addWidget(cmbHmiTestLayer, 0, 1);
+    layHmiTest->addWidget(btnHmiTestRun, 0, 2);
+    layHmiTest->addWidget(btnHmiTestStop, 0, 3);
+    layHmiTest->addWidget(new QLabel(QStringLiteral("工程:")), 1, 0);
+    layHmiTest->addWidget(txtHmiTestRepo, 1, 1, 1, 2);
+    QPushButton *btnHmiRepo = new QPushButton(QStringLiteral("浏览"), this);
+    layHmiTest->addWidget(btnHmiRepo, 1, 3);
+    layHmiTest->addWidget(new QLabel(QStringLiteral("模拟器:")), 2, 0);
+    layHmiTest->addWidget(txtHmiTestSimRoot, 2, 1, 1, 2);
+    QPushButton *btnHmiSim = new QPushButton(QStringLiteral("浏览"), this);
+    layHmiTest->addWidget(btnHmiSim, 2, 3);
+    layHmiTest->addWidget(new QLabel(QStringLiteral("后端:")), 3, 0);
+    layHmiTest->addWidget(txtHmiTestBackend, 3, 1, 1, 2);
+    QPushButton *btnHmiBackend = new QPushButton(QStringLiteral("浏览"), this);
+    layHmiTest->addWidget(btnHmiBackend, 3, 3);
+    grpHmiTest->setLayout(layHmiTest);
+    layout->addWidget(grpHmiTest);
+
+    connect(btnHmiRepo, &QPushButton::clicked, this, [this]() {
+        const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("选择 180 工程"),
+                                                              txtHmiTestRepo->text());
+        if (!dir.isEmpty()) {
+            txtHmiTestRepo->setText(dir);
+            saveHmiTestSettings();
+        }
+    });
+    connect(btnHmiSim, &QPushButton::clicked, this, [this]() {
+        const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("选择 ModbusSlave 目录"),
+                                                              txtHmiTestSimRoot->text());
+        if (!dir.isEmpty()) {
+            txtHmiTestSimRoot->setText(dir);
+            saveHmiTestSettings();
+        }
+    });
+    connect(btnHmiBackend, &QPushButton::clicked, this, [this]() {
+        const QString file = QFileDialog::getOpenFileName(this, QStringLiteral("选择 libmodbus_backend.so"),
+                                                          txtHmiTestBackend->text());
+        if (!file.isEmpty()) {
+            txtHmiTestBackend->setText(file);
+            saveHmiTestSettings();
+        }
+    });
+
+    QGroupBox *grpLog = new QGroupBox(QStringLiteral("测试输出"));
+    QVBoxLayout *layLog = new QVBoxLayout(grpLog);
+    txtHmiTestLog = new QTextEdit();
+    txtHmiTestLog->setReadOnly(true);
+    txtHmiTestLog->setPlaceholderText(QStringLiteral("测试输出…"));
+    txtHmiTestLog->setStyleSheet(
+        QStringLiteral("background: #1e1e1e; color: #d4d4d4; font-family: Monospace; font-size: 12px;"));
+    layLog->addWidget(txtHmiTestLog, 1);
+    layout->addWidget(grpLog, 1);
+
     return page;
 }
 
@@ -2000,17 +2297,19 @@ QWidget* MainWindow::createSimulatorPage()
 
     // LEFT: Main control panels (Start/Stop)
     QWidget *leftWidget = new QWidget();
-    leftWidget->setFixedWidth(420); // 增加左侧宽度从 320 到 420
+    leftWidget->setObjectName(QStringLiteral("simLeftPanel"));
+    leftWidget->setFixedWidth(420); // 增加左侧宽度从 320 到 420（随界面缩放同步调整）
     QVBoxLayout *leftLayout = new QVBoxLayout(leftWidget);
 
     QGroupBox *gMain = new QGroupBox("主设备控制 (Port 5020)");
     QVBoxLayout *lm = new QVBoxLayout();
     QHBoxLayout *lmBtns = new QHBoxLayout();
     btnSimStartMain = new QPushButton("启动");
+    AppStyle::primary(btnSimStartMain);
     btnSimStopMain = new QPushButton("停止");
     btnSimStopMain->setEnabled(false);
     lblSimMainStatus = new QLabel("离线");
-    lblSimMainStatus->setStyleSheet("color: red; font-weight: bold;");
+    AppStyle::setTextTone(lblSimMainStatus, AppStyle::Red);
     lmBtns->addWidget(btnSimStartMain);
     lmBtns->addWidget(btnSimStopMain);
     lmBtns->addStretch();
@@ -2029,10 +2328,11 @@ QWidget* MainWindow::createSimulatorPage()
     QVBoxLayout *la = new QVBoxLayout();
     QHBoxLayout *laBtns = new QHBoxLayout();
     btnSimStartAGV = new QPushButton("启动");
+    AppStyle::primary(btnSimStartAGV);
     btnSimStopAGV = new QPushButton("停止");
     btnSimStopAGV->setEnabled(false);
     lblSimAGVStatus = new QLabel("离线");
-    lblSimAGVStatus->setStyleSheet("color: red; font-weight: bold;");
+    AppStyle::setTextTone(lblSimAGVStatus, AppStyle::Red);
     laBtns->addWidget(btnSimStartAGV);
     laBtns->addWidget(btnSimStopAGV);
     laBtns->addStretch();
@@ -2081,19 +2381,17 @@ QWidget* MainWindow::createSimulatorPage()
     glWave->addLayout(hWaveBtns, 3, 0, 1, 4);
     lw->addLayout(glWave);
     tblWaveChannels = new QTableWidget();
-    tblWaveChannels->setColumnCount(9);
+    tblWaveChannels->setColumnCount(kWaveChannelColumnCount);
     tblWaveChannels->setHorizontalHeaderLabels(QStringList()
-                                               << QStringLiteral("操作") << QStringLiteral("描述")
-                                               << QStringLiteral("设备") << QStringLiteral("地址")
-                                               << QStringLiteral("类型") << QStringLiteral("最大")
-                                               << QStringLiteral("最小") << QStringLiteral("周期(s)")
+                                               << QStringLiteral("描述")
                                                << QStringLiteral("状态"));
     tblWaveChannels->setEditTriggers(QAbstractItemView::NoEditTriggers);
     tblWaveChannels->setSelectionBehavior(QAbstractItemView::SelectRows);
     tblWaveChannels->setSelectionMode(QAbstractItemView::SingleSelection);
+    tblWaveChannels->setContextMenuPolicy(Qt::CustomContextMenu);
     tblWaveChannels->horizontalHeader()->setStretchLastSection(false);
-    tblWaveChannels->horizontalHeader()->setSectionResizeMode(kWaveChannelActionColumn, QHeaderView::ResizeToContents);
     tblWaveChannels->horizontalHeader()->setSectionResizeMode(kWaveChannelDescriptionColumn, QHeaderView::Stretch);
+    tblWaveChannels->horizontalHeader()->setSectionResizeMode(kWaveChannelStatusColumn, QHeaderView::ResizeToContents);
     lw->addWidget(tblWaveChannels);
     tabSimTools->addTab(pageWave, "周期波形");
 
@@ -2266,6 +2564,7 @@ void MainWindow::createMenus()
         QStringLiteral("性能监控"),
         QStringLiteral("快捷助手"),
         QStringLiteral("生活办公"),
+        QStringLiteral("180 无PLC测试"),
     };
     for (int i = 0; i < pageNames.size(); ++i) {
         QAction *act = viewMenu->addAction(pageNames.at(i));
@@ -2330,9 +2629,9 @@ void MainWindow::createMenus()
     toolsMenu->addSeparator();
 
     QAction *actHmiTest = toolsMenu->addAction(QStringLiteral("运行 180 无 PLC 测试"));
-    actHmiTest->setToolTip(QStringLiteral("打开 Git 工作流并按已保存配置运行 scripts/tests/run_tests.sh"));
+    actHmiTest->setToolTip(QStringLiteral("打开「180 无PLC测试」页并按已保存配置运行 scripts/tests/run_tests.sh"));
     connect(actHmiTest, &QAction::triggered, this, [this]() {
-        navWidget->setCurrentRow(2);
+        showHmiTestPage();
         onHmiTestRunClicked();
     });
 
@@ -3058,6 +3357,8 @@ void MainWindow::createLayouts()
     performancePageWidget = createPerformancePage();
     inputQuickerPageWidget = new InputQuickerWidget(this);
     lifeAssistantPageWidget = createLifeAssistantPage();
+    hmiTestPageWidget = createHmiTestPage();
+    NoWheelFilter::installOnComboBoxes(hmiTestPageWidget);
     
     stackedWidget->addWidget(modbusPageWidget);
     stackedWidget->addWidget(serialPageWidget);
@@ -3067,12 +3368,13 @@ void MainWindow::createLayouts()
     stackedWidget->addWidget(performancePageWidget);
     stackedWidget->addWidget(inputQuickerPageWidget);
     stackedWidget->addWidget(lifeAssistantPageWidget);
+    stackedWidget->addWidget(hmiTestPageWidget);
 
     QWidget *contentHost = new QWidget();
     contentHost->setObjectName(QStringLiteral("contentHost"));
-    contentHost->setStyleSheet(QStringLiteral("#contentHost { background: #f4f6f8; }"));
+    contentHost->setStyleSheet(QStringLiteral("#contentHost { background: #f5f5f7; }"));
     QVBoxLayout *contentLayout = new QVBoxLayout(contentHost);
-    contentLayout->setContentsMargins(14, 12, 14, 12);
+    contentLayout->setContentsMargins(16, 14, 16, 14);
     contentLayout->setSpacing(0);
     contentLayout->addWidget(stackedWidget);
     
@@ -3190,11 +3492,8 @@ void MainWindow::createConnections()
         connect(cmbGitBranches->view(), &QAbstractItemView::doubleClicked, this,
                 [this](const QModelIndex &) { onGitCheckoutClicked(); });
     }
-    connect(btnGitGoalAdd, &QPushButton::clicked, this, &MainWindow::onGitGoalAddClicked);
-    connect(btnGitGoalEdit, &QPushButton::clicked, this, &MainWindow::onGitGoalEditClicked);
-    connect(btnGitGoalDelete, &QPushButton::clicked, this, &MainWindow::onGitGoalDeleteClicked);
-    connect(btnGitGoalStart, &QPushButton::clicked, this, &MainWindow::onGitGoalStartClicked);
     connect(tblGitGoals, &QTableWidget::cellDoubleClicked, this, &MainWindow::onGitGoalRowDoubleClicked);
+    connect(tblGitGoals, &QTableWidget::customContextMenuRequested, this, &MainWindow::onGitGoalContextMenu);
     connect(btnGitRefreshBranches, &QPushButton::clicked, this, [this]() {
         onGitRefreshBranchesClicked(false);
     });
@@ -3249,6 +3548,8 @@ void MainWindow::createConnections()
     connect(btnGitSoftReset, &QPushButton::clicked, this, &MainWindow::onGitSoftResetClicked);
     connect(btnScpTransfer, &QPushButton::clicked, this, &MainWindow::onScpTransferClicked);
     connect(btnScpUseBackup, &QPushButton::clicked, this, &MainWindow::onScpUseBackupClicked);
+    connect(btnScpRunRemote, &QPushButton::clicked, this, &MainWindow::onScpRunRemoteClicked);
+    connect(btnScpOpenRunLogs, &QPushButton::clicked, this, &MainWindow::onScpOpenRunLogsClicked);
     connect(btnRebootTarget, &QPushButton::clicked, this, &MainWindow::onRebootTargetClicked);
     connect(cmbScpTargetIp, QOverload<int>::of(&QComboBox::activated),
             this, &MainWindow::onScpTargetActivated);
@@ -3272,10 +3573,10 @@ void MainWindow::createConnections()
     // Waveform Controls
     connect(btnWaveAdd, &QPushButton::clicked, this, &MainWindow::onSimAddCyclicTimerClicked);
     connect(btnWaveStopAll, &QPushButton::clicked, this, &MainWindow::onSimStopAllWaveformsClicked);
+    connect(tblWaveChannels, &QTableWidget::customContextMenuRequested,
+            this, &MainWindow::onSimWaveChannelContextMenu);
     connect(tblWaveChannels, &QTableWidget::cellClicked, this, [this](int row, int column) {
-        if (column == kWaveChannelActionColumn) {
-            return;
-        }
+        Q_UNUSED(column);
         loadWaveChannelIntoForm(row);
     });
     if (tblWaveChannels->selectionModel()) {
@@ -3339,28 +3640,41 @@ void MainWindow::refreshWaveChannelsTable()
     QSignalBlocker selectionBlocker(tblWaveChannels->selectionModel());
 
     tblWaveChannels->setRowCount(simCyclicTimers.size());
+    const QBrush runningBg(QColor(QStringLiteral("#e8f8ee")));
+    const QBrush runningFg(QColor(QStringLiteral("#1b7f3b")));
     for (int i = 0; i < simCyclicTimers.size(); ++i) {
         const CyclicTimer &ct = simCyclicTimers[i];
-        tblWaveChannels->setItem(i, kWaveChannelDescriptionColumn, new QTableWidgetItem(waveChannelDescription(ct.device, ct.addr)));
-        tblWaveChannels->setItem(i, 2, new QTableWidgetItem(ct.device == QLatin1String("Main") ? QStringLiteral("主设备") : QStringLiteral("AGV")));
-        tblWaveChannels->setItem(i, 3, new QTableWidgetItem(QString::number(ct.addr)));
-        tblWaveChannels->setItem(i, 4, new QTableWidgetItem(ct.type));
-        tblWaveChannels->setItem(i, 5, new QTableWidgetItem(QString::number(ct.maxValue, 'f', 3)));
-        tblWaveChannels->setItem(i, 6, new QTableWidgetItem(QString::number(ct.minValue, 'f', 3)));
-        tblWaveChannels->setItem(i, 7, new QTableWidgetItem(QString::number(ct.period, 'f', 3)));
-        tblWaveChannels->setItem(i, 8, new QTableWidgetItem(ct.active ? QStringLiteral("运行中") : QStringLiteral("停止")));
+        const QString deviceName = ct.device == QLatin1String("Main")
+                                       ? QStringLiteral("主设备") : QStringLiteral("AGV");
+        QString desc = waveChannelDescription(ct.device, ct.addr);
+        if (desc.isEmpty()) {
+            desc = QStringLiteral("%1 地址 %2").arg(deviceName).arg(ct.addr);
+        }
+        auto *descItem = new QTableWidgetItem(desc);
+        descItem->setToolTip(QStringLiteral("%1 地址 %2\n类型:%3  最大:%4  最小:%5  周期:%6s")
+                                 .arg(deviceName)
+                                 .arg(ct.addr)
+                                 .arg(ct.type)
+                                 .arg(ct.maxValue, 0, 'f', 3)
+                                 .arg(ct.minValue, 0, 'f', 3)
+                                 .arg(ct.period, 0, 'f', 3));
+        tblWaveChannels->setItem(i, kWaveChannelDescriptionColumn, descItem);
+        tblWaveChannels->setItem(i, kWaveChannelStatusColumn,
+                                 new QTableWidgetItem(ct.active ? QStringLiteral("运行中") : QStringLiteral("停止")));
 
-        auto *ops = new QWidget(tblWaveChannels);
-        auto *opsLay = new QHBoxLayout(ops);
-        opsLay->setContentsMargins(2, 2, 2, 2);
-        opsLay->setSpacing(4);
-        auto *btnToggle = new QPushButton(ct.active ? QStringLiteral("停止") : QStringLiteral("启动"), ops);
-        auto *btnRemove = new QPushButton(QStringLiteral("删除"), ops);
-        opsLay->addWidget(btnToggle);
-        opsLay->addWidget(btnRemove);
-        tblWaveChannels->setCellWidget(i, kWaveChannelActionColumn, ops);
-        connect(btnToggle, &QPushButton::clicked, this, &MainWindow::onSimToggleWaveChannelClicked);
-        connect(btnRemove, &QPushButton::clicked, this, &MainWindow::onSimRemoveCyclicTimerClicked);
+        for (int col = 0; col < kWaveChannelColumnCount; ++col) {
+            QTableWidgetItem *item = tblWaveChannels->item(i, col);
+            if (!item) {
+                continue;
+            }
+            if (ct.active) {
+                item->setBackground(runningBg);
+                item->setForeground(runningFg);
+            } else {
+                item->setBackground(QBrush());
+                item->setForeground(QBrush());
+            }
+        }
     }
 
     if (waveFormEditingIndex >= 0 && waveFormEditingIndex < simCyclicTimers.size()) {
@@ -3373,23 +3687,6 @@ int MainWindow::findWaveChannelIndex(const QString &device, quint16 addr) const
     for (int i = 0; i < simCyclicTimers.size(); ++i) {
         if (simCyclicTimers[i].device == device && simCyclicTimers[i].addr == addr) {
             return i;
-        }
-    }
-    return -1;
-}
-
-int MainWindow::waveChannelRowForButton(const QWidget *btn) const
-{
-    if (!btn || !tblWaveChannels) {
-        return -1;
-    }
-    for (int r = 0; r < tblWaveChannels->rowCount(); ++r) {
-        QWidget *cell = tblWaveChannels->cellWidget(r, kWaveChannelActionColumn);
-        if (!cell) {
-            continue;
-        }
-        if (cell == btn || cell->isAncestorOf(btn)) {
-            return r;
         }
     }
     return -1;
@@ -3626,9 +3923,34 @@ void MainWindow::onSimAddCyclicTimerClicked()
     applyWaveChannelFromForm();
 }
 
-void MainWindow::onSimToggleWaveChannelClicked()
+void MainWindow::onSimWaveChannelContextMenu(const QPoint &pos)
 {
-    const int row = waveChannelRowForButton(qobject_cast<QPushButton *>(sender()));
+    if (!tblWaveChannels) {
+        return;
+    }
+    const QModelIndex index = tblWaveChannels->indexAt(pos);
+    if (!index.isValid()) {
+        return;
+    }
+    const int row = index.row();
+    if (row < 0 || row >= simCyclicTimers.size()) {
+        return;
+    }
+
+    tblWaveChannels->selectRow(row);
+    loadWaveChannelIntoForm(row);
+
+    QMenu menu(tblWaveChannels);
+    const bool active = simCyclicTimers.at(row).active;
+    QAction *actToggle = menu.addAction(active ? QStringLiteral("停止") : QStringLiteral("启动"));
+    QAction *actRemove = menu.addAction(QStringLiteral("删除"));
+    connect(actToggle, &QAction::triggered, this, [this, row]() { toggleWaveChannelAt(row); });
+    connect(actRemove, &QAction::triggered, this, [this, row]() { removeWaveChannelAt(row); });
+    menu.exec(tblWaveChannels->viewport()->mapToGlobal(pos));
+}
+
+void MainWindow::toggleWaveChannelAt(int row)
+{
     if (row < 0 || row >= simCyclicTimers.size()) {
         return;
     }
@@ -3648,10 +3970,11 @@ void MainWindow::onSimToggleWaveChannelClicked()
     updateSimTickTimerState();
 }
 
-void MainWindow::onSimRemoveCyclicTimerClicked()
+void MainWindow::removeWaveChannelAt(int row)
 {
-    const int row = waveChannelRowForButton(qobject_cast<QPushButton *>(sender()));
-    if (row < 0 || row >= simCyclicTimers.size()) return;
+    if (row < 0 || row >= simCyclicTimers.size()) {
+        return;
+    }
 
     if (txtSimLog) {
         const QString msg = QStringLiteral("停止并移除波形通道: %1 地址 %2")
@@ -3669,6 +3992,16 @@ void MainWindow::onSimRemoveCyclicTimerClicked()
     refreshWaveChannelsTable();
     updateSimTickTimerState();
     updateWaveFormApplyButton();
+}
+
+void MainWindow::onSimToggleWaveChannelClicked()
+{
+    toggleWaveChannelAt(tblWaveChannels ? tblWaveChannels->currentRow() : -1);
+}
+
+void MainWindow::onSimRemoveCyclicTimerClicked()
+{
+    removeWaveChannelAt(tblWaveChannels ? tblWaveChannels->currentRow() : -1);
 }
 
 void MainWindow::onSimTimerTick()
@@ -4251,14 +4584,14 @@ void MainWindow::logMessage(const QString &msg, bool isError) {
 void MainWindow::updateConnectionStatus(bool connected) {
     if (connected) {
         lblStatusText->setText("已连接");
-        lblStatusText->setStyleSheet("color: green; font-weight: bold;");
+        AppStyle::setTextTone(lblStatusText, AppStyle::Green);
         btnConnect->setEnabled(false);
         btnDisconnect->setEnabled(true);
         // Start continuous if checked
         if (chkContinuousRead->isChecked()) continuousTimer->start(spinReadInterval->value());
     } else {
         lblStatusText->setText("未连接");
-        lblStatusText->setStyleSheet("color: red; font-weight: bold;");
+        AppStyle::setTextTone(lblStatusText, AppStyle::Red);
         btnConnect->setEnabled(true);
         btnDisconnect->setEnabled(false);
     }
@@ -4291,12 +4624,12 @@ void MainWindow::onStartSimulatorClicked()
             btnSimStartMain->setEnabled(false);
             btnSimStopMain->setEnabled(true);
             lblSimMainStatus->setText("离线");
-            lblSimMainStatus->setStyleSheet("color: red; font-weight: bold;");
+            AppStyle::setTextTone(lblSimMainStatus, AppStyle::Red);
         } else {
             btnSimStartMain->setEnabled(true);
             btnSimStopMain->setEnabled(false);
             lblSimMainStatus->setText("离线");
-            lblSimMainStatus->setStyleSheet("color: red; font-weight: bold;");
+            AppStyle::setTextTone(lblSimMainStatus, AppStyle::Red);
         }
     } else if (b == btnSimStartAGV) {
         QString bind = txtSimBindIP->text().trimmed();
@@ -4308,12 +4641,12 @@ void MainWindow::onStartSimulatorClicked()
             btnSimStartAGV->setEnabled(false);
             btnSimStopAGV->setEnabled(true);
             lblSimAGVStatus->setText("离线");
-            lblSimAGVStatus->setStyleSheet("color: red; font-weight: bold;");
+            AppStyle::setTextTone(lblSimAGVStatus, AppStyle::Red);
         } else {
             btnSimStartAGV->setEnabled(true);
             btnSimStopAGV->setEnabled(false);
             lblSimAGVStatus->setText("离线");
-            lblSimAGVStatus->setStyleSheet("color: red; font-weight: bold;");
+            AppStyle::setTextTone(lblSimAGVStatus, AppStyle::Red);
         }
     }
 }
@@ -4329,7 +4662,7 @@ void MainWindow::onStopSimulatorClicked()
         btnSimStartMain->setEnabled(true);
         btnSimStopMain->setEnabled(false);
         lblSimMainStatus->setText("离线");
-        lblSimMainStatus->setStyleSheet("color: red; font-weight: bold;");
+        AppStyle::setTextTone(lblSimMainStatus, AppStyle::Red);
     } else if (b == btnSimStopAGV) {
         simAGVDevice->stop();
         simLastReadValues.remove("AGV");
@@ -4337,7 +4670,7 @@ void MainWindow::onStopSimulatorClicked()
         btnSimStartAGV->setEnabled(true);
         btnSimStopAGV->setEnabled(false);
         lblSimAGVStatus->setText("离线");
-        lblSimAGVStatus->setStyleSheet("color: red; font-weight: bold;");
+        AppStyle::setTextTone(lblSimAGVStatus, AppStyle::Red);
     }
 }
 
@@ -5720,14 +6053,14 @@ void MainWindow::onSerialCloseClicked() {
 void MainWindow::updateSerialStatus(bool connected) {
     if (connected) {
         lblSerialStatus->setText("串口已打开");
-        lblSerialStatus->setStyleSheet("color: green; font-weight: bold;");
+        AppStyle::setTextTone(lblSerialStatus, AppStyle::Green);
         btnSerialOpen->setEnabled(false);
         btnSerialClose->setEnabled(true);
         cmbSerialPort->setEnabled(false);
         cmbBaudRate->setEnabled(false);
     } else {
         lblSerialStatus->setText("串口关闭");
-        lblSerialStatus->setStyleSheet("color: red; font-weight: bold;");
+        AppStyle::setTextTone(lblSerialStatus, AppStyle::Red);
         btnSerialOpen->setEnabled(true);
         btnSerialClose->setEnabled(false);
         cmbSerialPort->setEnabled(true);
@@ -5981,8 +6314,7 @@ void MainWindow::updateGitApplyMainFromMainUi()
 
     btnGitApplyMainOntoFeature->setEnabled(true);
     btnGitApplyMainOntoFeature->setText(QStringLiteral("同步主分支修改 (%1)").arg(count));
-    btnGitApplyMainOntoFeature->setStyleSheet(
-        QStringLiteral("background-color: #c8e6c9; font-weight: bold;"));
+    AppStyle::tint(btnGitApplyMainOntoFeature, AppStyle::Green);
     btnGitApplyMainOntoFeature->setToolTip(
         QStringLiteral("主分支 [%1] 有 %2 个提交尚未包含在功能分支 [%3] 中。"
                        "点击后将该分支 rebase 到最新主分支（单人仓库，会改写该分支历史）。")
@@ -6422,6 +6754,22 @@ void MainWindow::onGitConsoleCommandSubmitted()
 
 bool MainWindow::eventFilter(QObject *watched, QEvent *event)
 {
+    if (event && event->type() == QEvent::MouseButtonDblClick
+        && watched && watched->property("gitGoalCellEdit").toBool()) {
+        const auto *me = static_cast<QMouseEvent *>(event);
+        if (me->button() == Qt::LeftButton && tblGitGoals) {
+            auto *widget = qobject_cast<QWidget *>(watched);
+            const QPoint vp = widget ? widget->mapTo(tblGitGoals->viewport(), me->pos())
+                                     : me->pos();
+            const QModelIndex idx = tblGitGoals->indexAt(vp);
+            const int row = idx.isValid() ? idx.row() : tblGitGoals->currentRow();
+            if (row >= 0) {
+                tblGitGoals->setCurrentCell(row, GitGoalColTitle);
+                onGitGoalEditClicked();
+                return true;
+            }
+        }
+    }
     if (watched == cmbGitBranches && event && event->type() == QEvent::MouseButtonDblClick) {
         const auto *me = static_cast<QMouseEvent *>(event);
         if (me->button() == Qt::LeftButton) {
@@ -6557,17 +6905,37 @@ void MainWindow::saveHmiTestSettings()
     settings.endGroup();
 }
 
+void MainWindow::showHmiTestPage()
+{
+    if (!navWidget || !stackedWidget || !hmiTestPageWidget) {
+        return;
+    }
+    const int idx = stackedWidget->indexOf(hmiTestPageWidget);
+    if (idx >= 0) {
+        navWidget->setCurrentRow(idx);
+    }
+}
+
+void MainWindow::appendHmiTestLogHtml(const QString &html)
+{
+    if (!txtHmiTestLog || html.isEmpty()) {
+        return;
+    }
+    txtHmiTestLog->append(html);
+    txtHmiTestLog->moveCursor(QTextCursor::End);
+}
+
 void MainWindow::onHmiTestRunClicked()
 {
     if (hmiTestProcess && hmiTestProcess->state() != QProcess::NotRunning) {
-        appendGitLogHtml(QStringLiteral("<font color='orange'>[无PLC测试] 已有测试在运行</font>"));
+        appendHmiTestLogHtml(QStringLiteral("<font color='orange'>[无PLC测试] 已有测试在运行</font>"));
         return;
     }
     saveHmiTestSettings();
     const QString repo = txtHmiTestRepo->text().trimmed();
     const QString script = repo + QStringLiteral("/scripts/tests/run_tests.sh");
     if (!QFileInfo::exists(script)) {
-        appendGitLogHtml(QStringLiteral("<font color='red'>[无PLC测试] 找不到 %1</font>")
+        appendHmiTestLogHtml(QStringLiteral("<font color='red'>[无PLC测试] 找不到 %1</font>")
                              .arg(script.toHtmlEscaped()));
         return;
     }
@@ -6593,7 +6961,7 @@ void MainWindow::onHmiTestRunClicked()
     hmiTestProcess->setProcessEnvironment(env);
     hmiTestProcess->setWorkingDirectory(repo);
     const QString layer = cmbHmiTestLayer->currentText();
-    appendGitLogHtml(QStringLiteral("<font color='gray'>[无PLC测试] 开始 %1 %2，完成后输出日志</font>")
+    appendHmiTestLogHtml(QStringLiteral("<font color='gray'>[无PLC测试] 开始 %1 %2，完成后输出日志</font>")
                          .arg(script.toHtmlEscaped(), layer.toHtmlEscaped()));
     btnHmiTestRun->setEnabled(false);
     btnHmiTestStop->setEnabled(true);
@@ -6601,7 +6969,7 @@ void MainWindow::onHmiTestRunClicked()
     if (!hmiTestProcess->waitForStarted(3000)) {
         btnHmiTestRun->setEnabled(true);
         btnHmiTestStop->setEnabled(false);
-        appendGitLogHtml(QStringLiteral("<font color='red'>[无PLC测试] 启动失败: %1</font>")
+        appendHmiTestLogHtml(QStringLiteral("<font color='red'>[无PLC测试] 启动失败: %1</font>")
                              .arg(hmiTestProcess->errorString().toHtmlEscaped()));
     }
 }
@@ -6645,13 +7013,13 @@ void MainWindow::flushHmiTestLog(int exitCode, QProcess::ExitStatus status)
         }
     }
 
-    if (txtGitLog && !text.trimmed().isEmpty()) {
-        QTextCursor cursor(txtGitLog->document());
+    if (txtHmiTestLog && !text.trimmed().isEmpty()) {
+        QTextCursor cursor(txtHmiTestLog->document());
         cursor.movePosition(QTextCursor::End);
         cursor.insertBlock();
         cursor.insertText(text.endsWith(QLatin1Char('\n')) ? text : text + QLatin1Char('\n'));
-        txtGitLog->setTextCursor(cursor);
-        txtGitLog->moveCursor(QTextCursor::End);
+        txtHmiTestLog->setTextCursor(cursor);
+        txtHmiTestLog->moveCursor(QTextCursor::End);
     }
 
     const bool ok = status == QProcess::NormalExit && exitCode == 0;
@@ -6664,7 +7032,7 @@ void MainWindow::flushHmiTestLog(int exitCode, QProcess::ExitStatus status)
     } else {
         summary += QStringLiteral("<br><font color='orange'>[无PLC测试] 日志文件写入失败</font>");
     }
-    appendGitLogHtml(summary);
+    appendHmiTestLogHtml(summary);
 }
 
 void MainWindow::onHmiTestStopClicked()
@@ -6751,11 +7119,11 @@ void MainWindow::applyGitPendingBlinkStyle()
     }
     if (gitPendingBlinkOn) {
         lblGitPendingStatus->setStyleSheet(
-            QStringLiteral("color: #ffffff; background-color: #c0392b; font-weight: 600;"
-                           " padding: 1px 6px; border-radius: 3px;"));
+            QStringLiteral("color: #ffffff; background-color: #ff3b30; font-weight: 600;"
+                           " padding: 2px 7px; border-radius: 5px;"));
     } else {
         lblGitPendingStatus->setStyleSheet(
-            QStringLiteral("color: #c0392b; font-weight: 600;"));
+            QStringLiteral("color: #e03128; font-weight: 600;"));
     }
 }
 
@@ -10044,8 +10412,9 @@ void MainWindow::onGitRefreshLogClicked() {
     if (branch.startsWith(QStringLiteral("* "))) {
         branch = branch.mid(2).trimmed();
     }
+    QString logRef;
     if (!branch.isEmpty()) {
-        QString logRef = branch;
+        logRef = branch;
         if (logRef.startsWith(QStringLiteral("remotes/origin/"))) {
             logRef = QStringLiteral("origin/") + logRef.mid(QStringLiteral("remotes/origin/").size());
         } else if (logRef.startsWith(QStringLiteral("remotes/"))) {
@@ -10065,18 +10434,153 @@ void MainWindow::onGitRefreshLogClicked() {
 #else
     QStringList lines = output.split('\n', QString::SkipEmptyParts);
 #endif
-    
-    cmbGitHistory->clear();
-    for (const QString &line : lines) {
-        cmbGitHistory->addItem(line.trimmed());
+
+    // 与主分支对比：不在主分支上的提交用 ◆ + 加粗 + 淡橙底标出，便于一眼找出本分支独有的提交。
+    QString mainBranch = resolveGitMainBranch(workDir);
+    QStringList branchOnlyHashes;
+    bool comparedWithMain = false;
+    if (!mainBranch.isEmpty() && !lines.isEmpty()) {
+        branchOnlyHashes = gitCommitsNotOnMainBranch(workDir, logRef, mainBranch,
+                                                     lines.size() + 1, &comparedWithMain);
     }
-    
-    txtGitLog->append("已刷新历史版本 (Git Log)");
+    if (!comparedWithMain && !lines.isEmpty()) {
+        // 记忆的主分支可能已在本仓库不存在，退回自动识别，避免整块对比静默失效。
+        const QString detected = detectDefaultMainBranch(workDir, gitBranchHintLinesFromCombo());
+        if (!detected.isEmpty() && detected != mainBranch) {
+            branchOnlyHashes = gitCommitsNotOnMainBranch(workDir, logRef, detected,
+                                                         lines.size() + 1, &comparedWithMain);
+            if (comparedWithMain) {
+                mainBranch = detected;
+            }
+        }
+    }
+
+    QFont branchOnlyFont = cmbGitHistory->font();
+    branchOnlyFont.setBold(true);
+
+    cmbGitHistory->clear();
+    int branchOnlyCount = 0;
+    for (const QString &line : lines) {
+        const QString entry = line.trimmed();
+        const int hashEnd = entry.indexOf(QStringLiteral(" - "));
+        const QString hash = hashEnd > 0 ? entry.left(hashEnd).trimmed() : QString();
+        const bool notOnMain = !hash.isEmpty() && branchOnlyHashes.contains(hash);
+
+        // 装饰只加在显示文本上，原始文本存进 UserRole，供回退操作解析。
+        cmbGitHistory->addItem(notOnMain ? QStringLiteral("◆ ") + entry
+                                         : QStringLiteral("  ") + entry,
+                               entry);
+        const int idx = cmbGitHistory->count() - 1;
+        if (notOnMain) {
+            ++branchOnlyCount;
+            // 注意：应用全局样式表会覆盖 Qt::ForegroundRole 的文字颜色，改用淡橙底 + 加粗。
+            cmbGitHistory->setItemData(idx, branchOnlyFont, Qt::FontRole);
+            cmbGitHistory->setItemData(idx, QBrush(QColor(QStringLiteral("#fff4e5"))),
+                                       Qt::BackgroundRole);
+            cmbGitHistory->setItemData(
+                idx,
+                QStringLiteral("该提交不在主分支 %1 上，只存在于当前查看的分支").arg(mainBranch),
+                Qt::ToolTipRole);
+        }
+    }
+
+    cmbGitHistory->setToolTip(
+        comparedWithMain
+            ? QStringLiteral("◆ 加粗并带浅橙底 = 不在主分支 %1 上的提交\n其余 = 已在主分支 %1 上的提交")
+                  .arg(mainBranch)
+            : QStringLiteral("版本历史（未能与主分支对比，可能是缺少主分支引用）"));
+
+    QString summary = QStringLiteral("已刷新历史版本 (Git Log)，共 %1 条").arg(lines.size());
+    if (comparedWithMain) {
+        summary += QStringLiteral("；其中 %1 条不在主分支 %2 上（◆ 标记）")
+                       .arg(branchOnlyCount)
+                       .arg(mainBranch);
+    }
+    txtGitLog->append(summary);
     refreshGitGoalsTable();
 }
 
+QStringList MainWindow::gitCommitsNotOnMainBranch(const QString &repoDir, const QString &logRef,
+                                                  const QString &mainBranch, int limit,
+                                                  bool *ok) const {
+    if (ok) {
+        *ok = false;
+    }
+    const QString main = mainBranch.trimmed();
+    if (repoDir.isEmpty() || main.isEmpty() || limit <= 0) {
+        return QStringList();
+    }
+
+    // 记忆里的主分支名未必有同名本地分支；本地 main 与 origin/main 也可能一前一后，
+    // 因此把两者取并集比较，避免把「已在主分支上」的提交误标成本分支独有。
+    QStringList refs;
+    QStringList candidates;
+    candidates << main;
+    if (!main.startsWith(QStringLiteral("origin/"))
+        && !main.startsWith(QStringLiteral("remotes/"))
+        && !main.startsWith(QStringLiteral("refs/"))) {
+        candidates << QStringLiteral("origin/") + main;
+    }
+    for (const QString &ref : candidates) {
+        QProcess probe;
+        probe.setWorkingDirectory(repoDir);
+        probe.start(PlatformPrefs::gitBinary(),
+                    QStringList() << QStringLiteral("rev-parse") << QStringLiteral("--verify")
+                                  << QStringLiteral("--quiet") << ref);
+        if (finishGitProcess(probe, 5000) && probe.exitCode() == 0) {
+            refs << ref;
+        }
+    }
+    if (refs.isEmpty()) {
+        return QStringList();
+    }
+
+    QStringList args;
+    args << QStringLiteral("log")
+         << QStringLiteral("--pretty=format:%h")
+         << QStringLiteral("-n") << QString::number(limit);
+    if (!logRef.isEmpty()) {
+        args << logRef;
+    }
+    args << QStringLiteral("--not") << refs;
+
+    QProcess process;
+    process.setWorkingDirectory(repoDir);
+    process.start(PlatformPrefs::gitBinary(), args);
+    if (!finishGitProcess(process, 15000) || process.exitCode() != 0) {
+        return QStringList();
+    }
+
+    const QString out = PlatformPrefs::decodeProcessOutput(process.readAllStandardOutput());
+#if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
+    const QStringList raw = out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+#else
+    const QStringList raw = out.split(QLatin1Char('\n'), QString::SkipEmptyParts);
+#endif
+    QStringList hashes;
+    for (const QString &hash : raw) {
+        const QString trimmed = hash.trimmed();
+        if (!trimmed.isEmpty()) {
+            hashes << trimmed;
+        }
+    }
+    if (ok) {
+        *ok = true;
+    }
+    return hashes;
+}
+
+QString MainWindow::gitHistoryEntryText(int index) const {
+    if (!cmbGitHistory || index < 0 || index >= cmbGitHistory->count()) {
+        return QString();
+    }
+    const QString raw = cmbGitHistory->itemData(index).toString();
+    return raw.isEmpty() ? cmbGitHistory->itemText(index) : raw;
+}
+
 void MainWindow::onGitResetClicked() {
-    QString selected = cmbGitHistory->currentText();
+    // 显示文本带 ◆ 标记，取原始文本解析哈希。
+    QString selected = gitHistoryEntryText(cmbGitHistory->currentIndex());
     if (selected.isEmpty()) return;
     
     // Extract Hash (first part before " - ")
@@ -10100,7 +10604,7 @@ void MainWindow::onGitSoftResetClicked() {
     
     if (reply == QMessageBox::Yes) {
         // 在重置前获取最新的提交信息
-        QString lastCommit = cmbGitHistory->itemText(0);
+        QString lastCommit = gitHistoryEntryText(0);
         QString commitMsg = "";
 
         // 解析格式: "%h - %cd : %s (%an)" -> 提取冒号后的提交信息
@@ -10212,6 +10716,29 @@ void MainWindow::onWinDeployClicked()
     dlg.exec();
 }
 
+namespace {
+
+// 日报只记录「做了什么工作」。合并分支、储藏、回退、变基残留属于 Git 自身操作，
+// 写进日报就是噪声，因此在收集提交时直接过滤。
+// 这里只匹配 git 自动生成的固定措辞，避免误伤「合并分支逻辑到公共模块」这类真实描述。
+bool isGitOperationCommitSubject(const QString &rawSubject)
+{
+    const QString subject = rawSubject.trimmed();
+    if (subject.isEmpty())
+        return true;
+
+    static const QRegularExpression generatedRe(QStringLiteral(
+        "^(?:"
+        "Merge (?:branch(?:es)?|remote-tracking branch(?:es)?|pull request|tag|commit)\\b" // git merge
+        "|Revert \"|Reapply \""                                                        // git revert
+        "|WIP on |index on |untracked files on |On \\S+: "                             // git stash
+        "|(?:fixup|squash|amend)!"                                                     // rebase --autosquash
+        ")"));
+    return generatedRe.match(subject).hasMatch();
+}
+
+} // namespace
+
 QString MainWindow::buildDailyReportContent(QString *errorOut, bool showUiWarnings) {
     if (errorOut)
         errorOut->clear();
@@ -10227,10 +10754,15 @@ QString MainWindow::buildDailyReportContent(QString *errorOut, bool showUiWarnin
     const QString today = QDate::currentDate().toString(QStringLiteral("yyyy-MM-dd"));
     QStringList numberedEntries;
 
+    // 记忆里的路径可能重复指向同一仓库，同一个仓库只统计一次，避免整段重复。
+    QSet<QString> seenRepos;
+    QSet<QString> seenEntries;
+
     for (const QString &rawPath : history) {
         const QString absPath = gitGoalsRepoKey(rawPath);
-        if (absPath.isEmpty())
+        if (absPath.isEmpty() || seenRepos.contains(absPath))
             continue;
+        seenRepos.insert(absPath);
 
         if (!QDir(absPath).exists()) {
             txtGitLog->append(
@@ -10249,7 +10781,11 @@ QString MainWindow::buildDailyReportContent(QString *errorOut, bool showUiWarnin
 
         const QString displayName = gitRepoDisplayName(absPath);
         for (const QString &subject : subjects) {
-            numberedEntries.append(QStringLiteral("【%1】%2").arg(displayName, subject));
+            const QString entry = QStringLiteral("【%1】%2").arg(displayName, subject);
+            if (seenEntries.contains(entry))
+                continue;
+            seenEntries.insert(entry);
+            numberedEntries.append(entry);
         }
     }
 
@@ -10435,6 +10971,13 @@ void MainWindow::onScpTransferClicked() {
     QString password = txtScpPassword->text();
     saveScpTargetHistory();
 
+    // 目标设备上还在跑旧程序时直接覆盖会失败（ETXTBSY），先让用户停掉。
+    if (remoteRunProcess && remoteRunProcess->state() != QProcess::NotRunning) {
+        txtGitLog->append(QStringLiteral(
+            "<font color='orange'>[传输] 远程进程正在运行，请先点击「停止远程进程」再传输。</font>"));
+        return;
+    }
+
     // 有未提交改动时才执行 add + commit，确保代码状态可追溯。
     if (gitHasUncommittedChanges(dir)) {
         if (!gitStageWithReview(dir)) {
@@ -10477,6 +11020,130 @@ void MainWindow::onScpTransferClicked() {
     continueScpSearchAndTransfer();
 }
 
+namespace {
+
+quint16 readPackedU16(const QByteArray &buf, int offset, bool littleEndian)
+{
+    if (offset < 0 || offset + 1 >= buf.size()) {
+        return 0;
+    }
+    const auto *p = reinterpret_cast<const unsigned char *>(buf.constData() + offset);
+    return littleEndian ? quint16(p[0] | (quint16(p[1]) << 8))
+                        : quint16(p[1] | (quint16(p[0]) << 8));
+}
+
+quint32 readPackedU32(const QByteArray &buf, int offset, bool littleEndian)
+{
+    if (offset < 0 || offset + 3 >= buf.size()) {
+        return 0;
+    }
+    const auto *p = reinterpret_cast<const unsigned char *>(buf.constData() + offset);
+    if (littleEndian) {
+        return quint32(p[0]) | (quint32(p[1]) << 8) | (quint32(p[2]) << 16) | (quint32(p[3]) << 24);
+    }
+    return quint32(p[3]) | (quint32(p[2]) << 8) | (quint32(p[1]) << 16) | (quint32(p[0]) << 24);
+}
+
+QString elfMachineName(quint16 machine)
+{
+    switch (machine) {
+    case 3:
+        return QStringLiteral("x86");
+    case 8:
+        return QStringLiteral("MIPS");
+    case 20:
+        return QStringLiteral("PowerPC");
+    case 21:
+        return QStringLiteral("PowerPC64");
+    case 40:
+        return QStringLiteral("ARM");
+    case 62:
+        return QStringLiteral("x86-64");
+    case 183:
+        return QStringLiteral("AArch64");
+    case 243:
+        return QStringLiteral("RISC-V");
+    default:
+        return QStringLiteral("未知 (e_machine=%1)").arg(machine);
+    }
+}
+
+QString peMachineName(quint16 machine)
+{
+    switch (machine) {
+    case 0x014c:
+        return QStringLiteral("x86");
+    case 0x01c0:
+        return QStringLiteral("ARM");
+    case 0x01c4:
+        return QStringLiteral("ARMNT");
+    case 0x8664:
+        return QStringLiteral("x86-64");
+    case 0xaa64:
+        return QStringLiteral("ARM64");
+    default:
+        return QStringLiteral("未知 (Machine=0x%1)").arg(machine, 0, 16);
+    }
+}
+
+QString describeDeployExecutableArch(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return QStringLiteral("无法读取文件头");
+    }
+
+    const QByteArray magic = file.peek(64);
+    if (magic.size() < 4) {
+        return QStringLiteral("文件过短，无法识别");
+    }
+    const auto *bytes = reinterpret_cast<const unsigned char *>(magic.constData());
+
+    if (bytes[0] == 0x7F && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F') {
+        if (magic.size() < 20) {
+            return QStringLiteral("ELF 头不完整");
+        }
+        const quint8 elfClass = bytes[4];
+        const quint8 elfData = bytes[5];
+        const bool littleEndian = (elfData != 2);
+        const quint16 machine = readPackedU16(magic, 18, littleEndian);
+        QString bits;
+        if (elfClass == 1) {
+            bits = QStringLiteral("32 位");
+        } else if (elfClass == 2) {
+            bits = QStringLiteral("64 位");
+        }
+        const QString arch = elfMachineName(machine);
+        if (bits.isEmpty()) {
+            return QStringLiteral("ELF %1").arg(arch);
+        }
+        return QStringLiteral("ELF %1（%2）").arg(arch, bits);
+    }
+
+    if (bytes[0] == 'M' && bytes[1] == 'Z') {
+        if (magic.size() < 64) {
+            return QStringLiteral("Windows PE（头不完整）");
+        }
+        const quint32 peOffset = readPackedU32(magic, 0x3C, true);
+        if (!file.seek(static_cast<qint64>(peOffset))) {
+            return QStringLiteral("Windows PE（无法定位 PE 头）");
+        }
+        const QByteArray pe = file.read(6);
+        if (pe.size() < 6 || pe.left(4) != QByteArray("PE\0\0", 4)) {
+            return QStringLiteral("Windows PE（无效 PE 头）");
+        }
+        return QStringLiteral("Windows PE %1").arg(peMachineName(readPackedU16(pe, 4, true)));
+    }
+
+    if (magic.startsWith("#!") || path.endsWith(QLatin1String(".sh"), Qt::CaseInsensitive)) {
+        return QStringLiteral("脚本（非二进制，无 CPU 架构）");
+    }
+
+    return QStringLiteral("无法识别");
+}
+
+} // namespace
+
 void MainWindow::continueScpSearchAndTransfer()
 {
     const QString dir = cmbGitDir ? cmbGitDir->currentText() : QString();
@@ -10495,30 +11162,37 @@ void MainWindow::continueScpSearchAndTransfer()
     }
 
     const QString latestFile = fi.absoluteFilePath();
-    txtGitLog->append(QString("发现最新可执行文件: %1 (修改时间: %2)").arg(fi.fileName()).arg(fi.lastModified().toString()));
+    const QString archText = describeDeployExecutableArch(latestFile);
+    txtGitLog->append(QStringLiteral("发现最新可执行文件: %1 (修改时间: %2，架构: %3)")
+                          .arg(fi.fileName(),
+                               fi.lastModified().toString(),
+                               archText));
 
-    // 检查文件时间与当前时间的差距
-    QDateTime now = QDateTime::currentDateTime();
-    qint64 diffSeconds = fi.lastModified().secsTo(now);
+    const QDateTime now = QDateTime::currentDateTime();
+    const qint64 diffSeconds = fi.lastModified().secsTo(now);
+    QString confirmText = QStringLiteral("即将传输的可执行文件架构如下，请确认与目标设备一致：\n\n"
+                                         "文件: %1\n"
+                                         "架构: %2\n"
+                                         "路径: %3\n"
+                                         "修改时间: %4\n"
+                                         "目标设备: %5")
+                              .arg(fi.fileName(),
+                                   archText,
+                                   latestFile,
+                                   fi.lastModified().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")),
+                                   targetIp);
     if (qAbs(diffSeconds) > 60) {
-        QString timeInfo = QString("找到的可执行文件 [%1] 与当前时间相差较大：\n\n"
-                                   "文件修改时间: %2\n"
-                                   "当前系统时间: %3\n"
-                                   "时间差距: %4 分钟 %5 秒\n\n"
-                                   "是否确认继续传输？")
-                               .arg(fi.fileName())
-                               .arg(fi.lastModified().toString("yyyy-MM-dd HH:mm:ss"))
-                               .arg(now.toString("yyyy-MM-dd HH:mm:ss"))
-                               .arg(qAbs(diffSeconds) / 60)
-                               .arg(qAbs(diffSeconds) % 60);
-        
-        QMessageBox::StandardButton reply;
-        reply = QMessageBox::question(this, "文件时间检查", timeInfo, 
-                                      QMessageBox::Yes | QMessageBox::No);
-        if (reply == QMessageBox::No) {
-            txtGitLog->append("用户取消传输：文件时间不匹配");
-            return;
-        }
+        confirmText += QStringLiteral("\n\n注意：文件时间与当前相差 %1 分钟 %2 秒。")
+                           .arg(qAbs(diffSeconds) / 60)
+                           .arg(qAbs(diffSeconds) % 60);
+    }
+    confirmText += QStringLiteral("\n\n是否继续传输？");
+
+    const auto reply = QMessageBox::question(this, QStringLiteral("确认传输架构"), confirmText,
+                                             QMessageBox::Yes | QMessageBox::No);
+    if (reply != QMessageBox::Yes) {
+        txtGitLog->append(QStringLiteral("用户取消传输：未确认可执行文件架构 %1").arg(archText));
+        return;
     }
 
     const QString fileName = fi.fileName();
@@ -10836,8 +11510,8 @@ void MainWindow::onScpUseBackupClicked()
     auto *btnPin = new QPushButton(QStringLiteral("收藏并重命名"), &dlg);
     auto *btnUnpin = new QPushButton(QStringLiteral("取消收藏"), &dlg);
     auto *btnClose = new QPushButton(QStringLiteral("关闭"), &dlg);
-    btnUse->setStyleSheet(QStringLiteral("background-color: #e8f5e9; font-weight: bold;"));
-    btnPin->setStyleSheet(QStringLiteral("background-color: #fff8e1; font-weight: bold;"));
+    AppStyle::tint(btnUse, AppStyle::Green);
+    AppStyle::tint(btnPin, AppStyle::Orange);
     btnRow->addWidget(btnUse);
     btnRow->addWidget(btnPin);
     btnRow->addWidget(btnUnpin);
@@ -11241,6 +11915,7 @@ void MainWindow::startScpStopAndUpload(const QString &repoDir, const QString &ta
                                 txtGitLog->append(
                                     QStringLiteral("传输成功: %1 已上传至 /userfs/app").arg(fileName));
                                 currentMonitoringProcess = fileName;
+                                lastTransferredExecutable = fileName;
                                 const QFileInfo transferred(latestFile);
                                 if (transferred.exists()) {
                                     rememberDeployExecutableBaseline(repoDir, transferred);
@@ -11315,6 +11990,7 @@ void MainWindow::startScpStopAndUpload(const QString &repoDir, const QString &ta
                                 txtGitLog->append(
                                     QStringLiteral("传输成功: %1 已上传至 /userfs/app").arg(fileName));
                                 currentMonitoringProcess = fileName;
+                                lastTransferredExecutable = fileName;
                                 const QFileInfo transferred(latestFile);
                                 if (transferred.exists()) {
                                     rememberDeployExecutableBaseline(repoDir, transferred);
@@ -11331,6 +12007,409 @@ void MainWindow::startScpStopAndUpload(const QString &repoDir, const QString &ta
             });
 
     stopProcess->start(QStringLiteral("sh"), QStringList() << QStringLiteral("-c") << fullRemoteCmd);
+#endif
+}
+
+void MainWindow::appendRemoteRunText(const QString &text)
+{
+    if (!txtGitLog || text.isEmpty()) {
+        return;
+    }
+    QTextCursor cursor(txtGitLog->document());
+    cursor.movePosition(QTextCursor::End);
+    QTextCharFormat fmt;
+    fmt.setFontFamily(QStringLiteral("Monospace"));
+    fmt.setForeground(QColor(QStringLiteral("#d4d4d4")));
+    cursor.insertText(text, fmt);
+    txtGitLog->setTextCursor(cursor);
+    txtGitLog->moveCursor(QTextCursor::End);
+}
+
+void MainWindow::handleRemoteRunBytes(const QByteArray &data, bool flushAll)
+{
+    remoteRunPendingBytes += data;
+
+    // 只解码完整行，避免把一个 UTF-8 多字节字符切成两半；
+    // 长时间没有换行时（如刷屏式输出）按 64KB 兜底，防止缓冲无限增长。
+    int cut = remoteRunPendingBytes.lastIndexOf('\n');
+    if (!flushAll) {
+        if (cut < 0 && remoteRunPendingBytes.size() < 64 * 1024) {
+            return;
+        }
+        if (cut >= 0) {
+            ++cut;
+        } else {
+            cut = remoteRunPendingBytes.size();
+        }
+    } else {
+        cut = remoteRunPendingBytes.size();
+    }
+
+    const QByteArray chunk = remoteRunPendingBytes.left(cut);
+    remoteRunPendingBytes.remove(0, cut);
+    if (chunk.isEmpty()) {
+        return;
+    }
+
+    // 本地日志保留原始字节（PTY 下是 CRLF，统一成 LF 方便查看），
+    // 面板显示去掉 ANSI 转义序列，避免出现乱码控制符。
+    if (remoteRunLogFile && remoteRunLogFile->isOpen()) {
+        QByteArray normalized = chunk;
+        normalized.replace("\r\n", "\n");
+        remoteRunLogFile->write(normalized);
+        remoteRunLogFile->flush();
+    }
+
+    static const QRegularExpression ansiRe(QStringLiteral("\\x1b\\[[0-9;?]*[ -/]*[@-~]"));
+    QString text = PlatformPrefs::decodeProcessOutput(chunk);
+    text.remove(ansiRe);
+    text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    appendRemoteRunText(text);
+}
+
+void MainWindow::finalizeRemoteRun(int exitCode, QProcess::ExitStatus status, const QString &note)
+{
+    const bool stopped = remoteRunStopRequested;
+    remoteRunStopRequested = false;
+
+    if (remoteRunLogFile) {
+        if (remoteRunLogFile->isOpen()) {
+            QByteArray footer;
+            footer += QStringLiteral("\n# 结束时间: %1\n")
+                          .arg(QDateTime::currentDateTime().toString(
+                              QStringLiteral("yyyy-MM-dd HH:mm:ss")))
+                          .toUtf8();
+            if (stopped) {
+                footer += QStringLiteral("# 状态: 用户手动停止\n").toUtf8();
+            } else {
+                footer += QStringLiteral("# 退出码: %1\n").arg(exitCode).toUtf8();
+                footer += QStringLiteral("# 状态: %1\n")
+                              .arg(status == QProcess::NormalExit ? QStringLiteral("正常退出")
+                                                                  : QStringLiteral("异常退出"))
+                              .toUtf8();
+            }
+            if (!note.isEmpty()) {
+                footer += QStringLiteral("# 说明: %1\n").arg(note).toUtf8();
+            }
+            remoteRunLogFile->write(footer);
+            remoteRunLogFile->flush();
+            remoteRunLogFile->close();
+        }
+        remoteRunLogFile->deleteLater();
+        remoteRunLogFile = nullptr;
+    }
+
+    remoteRunExecutable.clear();
+    remoteRunTargetIp.clear();
+    remoteRunPassword.clear();
+
+    if (btnScpRunRemote) {
+        btnScpRunRemote->setEnabled(true);
+        btnScpRunRemote->setText(QStringLiteral("运行远程进程"));
+        AppStyle::tint(btnScpRunRemote, AppStyle::Orange);
+    }
+
+    QString summary;
+    if (!note.isEmpty()) {
+        summary = QStringLiteral("<font color='red'>[远程运行] 启动失败: %1</font>")
+                      .arg(note.toHtmlEscaped());
+    } else if (stopped) {
+        summary = QStringLiteral("<font color='orange'>[远程运行] 已停止远程进程。</font>");
+    } else if (status == QProcess::NormalExit && exitCode == 0) {
+        summary = QStringLiteral("<font color='green'>[远程运行] 程序已退出，退出码 0。</font>");
+    } else {
+        summary = QStringLiteral("<font color='red'>[远程运行] 程序已退出，退出码 %1（%2）。</font>")
+                      .arg(exitCode)
+                      .arg(status == QProcess::NormalExit ? QStringLiteral("正常结束")
+                                                          : QStringLiteral("异常终止"));
+    }
+    if (!remoteRunLogPath.isEmpty()) {
+        summary += QStringLiteral("<br><font color='gray'>[远程运行] 输出已保存: %1</font>")
+                       .arg(remoteRunLogPath.toHtmlEscaped());
+    } else if (note.isEmpty()) {
+        summary += QStringLiteral("<br><font color='orange'>[远程运行] 本地日志写入失败，输出仅在面板可见。</font>");
+    }
+    txtGitLog->append(summary);
+    txtGitLog->moveCursor(QTextCursor::End);
+}
+
+QString MainWindow::remoteRunLogDir() const
+{
+    return QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("remote_run_logs"));
+}
+
+void MainWindow::onScpOpenRunLogsClicked()
+{
+    const QString dirPath = remoteRunLogDir();
+    if (!QDir().mkpath(dirPath)) {
+        const QString msg = QStringLiteral("无法创建日志目录: %1").arg(dirPath);
+        if (txtGitLog) {
+            txtGitLog->append(
+                QStringLiteral("<font color='red'>[日志] %1</font>").arg(msg.toHtmlEscaped()));
+        }
+        QMessageBox::warning(this, QStringLiteral("打开日志文件夹"), msg);
+        return;
+    }
+
+    if (QDesktopServices::openUrl(QUrl::fromLocalFile(dirPath))) {
+        if (txtGitLog) {
+            txtGitLog->append(QStringLiteral("<font color='gray'>[日志] 已打开 %1</font>")
+                                  .arg(dirPath.toHtmlEscaped()));
+        }
+        return;
+    }
+
+    const QString msg =
+        QStringLiteral("无法调用系统文件管理器打开目录：\n%1\n\n可手动复制该路径访问。").arg(dirPath);
+    if (txtGitLog) {
+        txtGitLog->append(
+            QStringLiteral("<font color='orange'>[日志] %1</font>").arg(msg.toHtmlEscaped()));
+    }
+    QMessageBox::information(this, QStringLiteral("打开日志文件夹"), msg);
+}
+
+void MainWindow::onScpRunRemoteClicked()
+{
+    const QString targetIp = cmbScpTargetIp ? cmbScpTargetIp->currentText().trimmed() : QString();
+    const QString password = txtScpPassword ? txtScpPassword->text() : QString();
+
+    // 正在运行 -> 本次点击作为“停止”
+    if (remoteRunProcess && remoteRunProcess->state() != QProcess::NotRunning) {
+        const QString runningName = remoteRunExecutable;
+        const QString runningIp = remoteRunTargetIp;
+        const QString runningPassword = remoteRunPassword;
+        remoteRunStopRequested = true;
+
+        txtGitLog->append(QStringLiteral("<font color='orange'>[远程运行] 正在停止 %1 …</font>")
+                              .arg(runningName.toHtmlEscaped()));
+        if (btnScpRunRemote) {
+            btnScpRunRemote->setEnabled(false);
+            btnScpRunRemote->setText(QStringLiteral("停止中…"));
+        }
+
+        QProcess *stream = remoteRunProcess;
+        const QPointer<QProcess> streamGuard(stream);
+        stream->terminate();
+        QTimer::singleShot(3000, this, [streamGuard]() {
+            if (streamGuard && streamGuard->state() != QProcess::NotRunning) {
+                streamGuard->kill();
+            }
+        });
+
+        // ssh 断开后远程进程可能残留，再补一次 pkill，保证下次能重新拉起。
+        if (!runningIp.isEmpty() && !runningName.isEmpty()) {
+            QString quotedName = runningName;
+            quotedName.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+            const QString killCmd = QStringLiteral("pkill -9 '%1'; exit 0").arg(quotedName);
+            QProcess *killer = new QProcess(this);
+            connect(killer, static_cast<void (QProcess::*)(int, QProcess::ExitStatus)>(&QProcess::finished),
+                    killer, &QProcess::deleteLater);
+            connect(killer, &QProcess::errorOccurred, killer, [killer](QProcess::ProcessError error) {
+                if (error == QProcess::FailedToStart) {
+                    killer->deleteLater();
+                }
+            });
+#ifdef Q_OS_WIN
+            QString sshError;
+            if (!WinSsh::startSsh(killer, runningIp, killCmd, runningPassword, &sshError)) {
+                killer->deleteLater();
+            }
+#else
+            QStringList killArgs;
+            if (!runningPassword.isEmpty()) {
+                killArgs << QStringLiteral("-p") << runningPassword << QStringLiteral("ssh")
+                         << QStringLiteral("-o") << QStringLiteral("StrictHostKeyChecking=no")
+                         << QStringLiteral("root@%1").arg(runningIp) << killCmd;
+                killer->start(QStringLiteral("sshpass"), killArgs);
+            } else {
+                killArgs << QStringLiteral("-o") << QStringLiteral("StrictHostKeyChecking=no")
+                         << QStringLiteral("root@%1").arg(runningIp) << killCmd;
+                killer->start(QStringLiteral("ssh"), killArgs);
+            }
+#endif
+        }
+        return;
+    }
+
+    if (targetIp.isEmpty()) {
+        txtGitLog->append(QStringLiteral("<font color='red'>错误: 请输入目标设备地址</font>"));
+        return;
+    }
+
+    // 要运行的进程：优先用最近一次成功传输的文件，其次沿用监测进程，最后回退到工程内最新可执行文件。
+    const QString dir = cmbGitDir ? cmbGitDir->currentText().trimmed() : QString();
+    QString executable = lastTransferredExecutable.trimmed();
+    QString source;
+    if (!executable.isEmpty()) {
+        source = QStringLiteral("最近一次传输");
+    } else {
+        executable = currentMonitoringProcess.trimmed();
+        if (!executable.isEmpty()) {
+            source = QStringLiteral("当前监测进程");
+        }
+    }
+    if (executable.isEmpty() && !dir.isEmpty() && QDir(dir).exists()) {
+        const QFileInfo fi = findLatestDeployExecutable(dir);
+        if (fi.exists()) {
+            executable = fi.fileName();
+            source = QStringLiteral("工程内最新可执行文件");
+        }
+    }
+    if (executable.isEmpty()) {
+        txtGitLog->append(QStringLiteral(
+            "<font color='red'>错误: 没有可运行的进程，请先执行一次「搜索并传输」。</font>"));
+        return;
+    }
+
+    saveScpTargetHistory();
+
+    const QString quotedProgram = shellSingleQuote(QStringLiteral("./%1").arg(executable));
+    const QString quotedName = shellSingleQuote(executable);
+    // 与手动登录后执行完全一致：登录+交互 shell 才会加载 /etc/profile、~/.bashrc，
+    // 目标机的 QT_QPA_PLATFORM / DISPLAY / WAYLAND_DISPLAY / LD_LIBRARY_PATH 等都在里面。
+    // 直接 sh -c 启动会丢掉这些环境，Qt 平台插件与 DPI 探测不同，界面比例会整体失调。
+    // 启动前先查同名进程：有就先 killall（不退则 killall -9），确认退出后再拉起新程序。
+    QStringList script;
+    script << QStringLiteral("echo \"[env] $(env | grep -E '^(QT_|DISPLAY=|WAYLAND_|LD_LIBRARY_PATH=)' | "
+                             "sort | tr '\\n' ' ')\" 2>/dev/null");
+    script << QStringLiteral("cd /userfs/app && chmod +x %1").arg(quotedProgram);
+    script << QStringLiteral("echo \"[远程运行] 检查目标设备上是否已有同名进程…\"");
+    script << QStringLiteral("if pidof %1 >/dev/null 2>&1; then").arg(quotedName);
+    script << QStringLiteral("  echo \"[远程运行] 检测到旧进程正在运行（PID: $(pidof %1)），先结束它…\"")
+                  .arg(quotedName);
+    script << QStringLiteral("  killall %1 2>/dev/null").arg(quotedName);
+    script << QStringLiteral("  sleep 1");
+    script << QStringLiteral("  if pidof %1 >/dev/null 2>&1; then").arg(quotedName);
+    script << QStringLiteral("    echo \"[远程运行] 旧进程未退出，执行 killall -9 …\"");
+    script << QStringLiteral("    killall -9 %1 2>/dev/null").arg(quotedName);
+    script << QStringLiteral("    sleep 1");
+    script << QStringLiteral("  fi");
+    script << QStringLiteral("  if pidof %1 >/dev/null 2>&1; then").arg(quotedName);
+    script << QStringLiteral("    echo \"[远程运行] 错误: 旧进程仍未退出，放弃启动。\"");
+    script << QStringLiteral("    exit 1");
+    script << QStringLiteral("  fi");
+    script << QStringLiteral("  echo \"[远程运行] 旧进程已结束，开始启动。\"");
+    script << QStringLiteral("else");
+    script << QStringLiteral("  echo \"[远程运行] 未检测到同名进程，直接启动。\"");
+    script << QStringLiteral("fi");
+    script << QStringLiteral("exec %1 2>&1").arg(quotedProgram);
+
+    const QString innerCmd = script.join(QLatin1Char('\n'));
+    const QString remoteCmd =
+        QStringLiteral("if [ -x /bin/bash ]; then bash -lic %1; else sh -lc %1; fi")
+            .arg(shellSingleQuote(innerCmd));
+
+    // 本地日志：与 monitor_logs 同目录，便于一起打包回传。
+    const QString logDir = remoteRunLogDir();
+    remoteRunLogPath.clear();
+    remoteRunPendingBytes.clear();
+    remoteRunExecutable = executable;
+    remoteRunTargetIp = targetIp;
+    remoteRunPassword = password;
+    remoteRunStopRequested = false;
+
+    if (QDir().mkpath(logDir)) {
+        QString safeName = executable;
+        safeName.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9_.-]")), QStringLiteral("_"));
+        remoteRunLogPath =
+            QDir(logDir).filePath(QStringLiteral("remote_run_%1_%2.log")
+                                      .arg(safeName,
+                                           QDateTime::currentDateTime().toString(
+                                               QStringLiteral("yyyyMMdd_HHmmss"))));
+    }
+
+    if (!remoteRunLogPath.isEmpty()) {
+        remoteRunLogFile = new QFile(remoteRunLogPath, this);
+        if (remoteRunLogFile->open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            QByteArray header;
+            header += QStringLiteral("# 远程运行日志\n").toUtf8();
+            header += QStringLiteral("# 开始时间: %1\n")
+                          .arg(QDateTime::currentDateTime().toString(
+                              QStringLiteral("yyyy-MM-dd HH:mm:ss")))
+                          .toUtf8();
+            header += QStringLiteral("# 目标设备: root@%1\n").arg(targetIp).toUtf8();
+            header += QStringLiteral("# 程序: /userfs/app/%1（%2）\n").arg(executable, source).toUtf8();
+            QString cmdForLog = innerCmd;
+            cmdForLog.replace(QLatin1Char('\n'), QStringLiteral("; "));
+            header += QStringLiteral("# 远程命令: %1\n\n").arg(cmdForLog).toUtf8();
+            remoteRunLogFile->write(header);
+            remoteRunLogFile->flush();
+        } else {
+            remoteRunLogFile->deleteLater();
+            remoteRunLogFile = nullptr;
+            remoteRunLogPath.clear();
+        }
+    }
+
+    txtGitLog->append(QStringLiteral("<font color='cyan'>[远程运行] 目标 %1，程序 %2（来源：%3）</font>")
+                          .arg(targetIp, executable, source));
+    txtGitLog->append(QStringLiteral(
+        "<font color='gray'>[远程运行] 启动前先检查目标设备上是否已有同名进程，有则先 killall。</font>"));
+    if (remoteRunLogPath.isEmpty()) {
+        txtGitLog->append(
+            QStringLiteral("<font color='orange'>[远程运行] 无法创建本地日志文件，输出只在面板显示。</font>"));
+    } else {
+        txtGitLog->append(QStringLiteral("<font color='gray'>[远程运行] 输出将保存到 %1</font>")
+                              .arg(remoteRunLogPath.toHtmlEscaped()));
+    }
+
+    QProcess *proc = new QProcess(this);
+    proc->setProcessChannelMode(QProcess::MergedChannels);
+    remoteRunProcess = proc;
+
+    connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc]() {
+        if (proc != remoteRunProcess) {
+            return;
+        }
+        handleRemoteRunBytes(proc->readAllStandardOutput(), false);
+    });
+    connect(proc, static_cast<void (QProcess::*)(int, QProcess::ExitStatus)>(&QProcess::finished), this,
+            [this, proc](int exitCode, QProcess::ExitStatus status) {
+                if (proc == remoteRunProcess) {
+                    handleRemoteRunBytes(proc->readAllStandardOutput(), true);
+                    remoteRunProcess = nullptr;
+                    finalizeRemoteRun(exitCode, status, QString());
+                }
+                proc->deleteLater();
+            });
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart || proc != remoteRunProcess) {
+            return;
+        }
+        remoteRunProcess = nullptr;
+        finalizeRemoteRun(-1, QProcess::CrashExit,
+                          QStringLiteral("无法启动 ssh/sshpass，请确认本机已安装 OpenSSH 客户端。"));
+        proc->deleteLater();
+    });
+
+    if (btnScpRunRemote) {
+        btnScpRunRemote->setText(QStringLiteral("停止远程进程"));
+        AppStyle::tint(btnScpRunRemote, AppStyle::Red);
+    }
+
+#ifdef Q_OS_WIN
+    QString sshError;
+    if (!WinSsh::startSsh(proc, targetIp, remoteCmd, password, &sshError, true)) {
+        remoteRunProcess = nullptr;
+        proc->deleteLater();
+        finalizeRemoteRun(-1, QProcess::CrashExit, sshError);
+    }
+#else
+    QStringList sshArgs;
+    if (!password.isEmpty()) {
+        sshArgs << QStringLiteral("-p") << password << QStringLiteral("ssh")
+                << QStringLiteral("-o") << QStringLiteral("StrictHostKeyChecking=no")
+                << QStringLiteral("-o") << QStringLiteral("ServerAliveInterval=30")
+                << QStringLiteral("-tt")
+                << QStringLiteral("root@%1").arg(targetIp) << remoteCmd;
+        proc->start(QStringLiteral("sshpass"), sshArgs);
+    } else {
+        sshArgs << QStringLiteral("-o") << QStringLiteral("StrictHostKeyChecking=no")
+                << QStringLiteral("-o") << QStringLiteral("ServerAliveInterval=30")
+                << QStringLiteral("-tt")
+                << QStringLiteral("root@%1").arg(targetIp) << remoteCmd;
+        proc->start(QStringLiteral("ssh"), sshArgs);
+    }
 #endif
 }
 
@@ -12152,11 +13231,21 @@ QStringList MainWindow::fetchTodayCommitSubjects(const QString &workDir) const {
 
     const QString today = QDate::currentDate().toString(QStringLiteral("yyyy-MM-dd"));
 
+    // --no-merges：合并提交只是把分支合到一起，本身不代表工作内容，日报里不该出现。
+    // 用 --branches/--remotes/--tags 代替 --all：--all 会把 refs/stash 也算进来，
+    // 而储藏提交的信息形如「WIP on xxx」「index on xxx」「untracked files on xxx」，
+    // 同样是 Git 操作噪声。
+    // --since 让 git 提前剪枝（大仓库上比拉全量历史再逐行判断快得多）。
     QStringList args;
     args << QStringLiteral("log")
-         << QStringLiteral("--all")
+         << QStringLiteral("--no-merges")
+         << QStringLiteral("--branches")
+         << QStringLiteral("--remotes")
+         << QStringLiteral("--tags")
+         << QStringLiteral("--since=%1 00:00:00").arg(today)
          << QStringLiteral("--pretty=format:%h - %cd : %s (%an)")
-         << QStringLiteral("--date=short");
+         << QStringLiteral("--date=short")
+         << QStringLiteral("HEAD");
 
     QProcess process;
     process.setWorkingDirectory(workDir);
@@ -12172,6 +13261,9 @@ QStringList MainWindow::fetchTodayCommitSubjects(const QString &workDir) const {
     const QStringList lines = output.split(QLatin1Char('\n'), QString::SkipEmptyParts);
 #endif
 
+    // 同一处改动可能因 cherry-pick / 变基重复出现，日报里只保留一条。
+    QSet<QString> seenSubjects;
+
     for (const QString &item : lines) {
         const int dashIdx = item.indexOf(QStringLiteral(" - "));
         const int colonIdx = item.indexOf(QStringLiteral(" : "));
@@ -12179,15 +13271,23 @@ QStringList MainWindow::fetchTodayCommitSubjects(const QString &workDir) const {
             continue;
 
         const QString datePart = item.mid(dashIdx + 3, colonIdx - (dashIdx + 3)).trimmed();
-        if (datePart == today) {
-            QString subject = item.mid(colonIdx + 3);
-            const int authorIdx = subject.lastIndexOf(QStringLiteral(" ("));
-            if (authorIdx != -1)
-                subject = subject.left(authorIdx);
-            todayCommits.prepend(subject.trimmed());
-        } else if (datePart < today) {
-            break;
-        }
+        // 跨分支的提交日期并不单调，不能用「小于今天就 break」提前退出。
+        if (datePart != today)
+            continue;
+
+        QString subject = item.mid(colonIdx + 3);
+        const int authorIdx = subject.lastIndexOf(QStringLiteral(" ("));
+        if (authorIdx != -1)
+            subject = subject.left(authorIdx);
+        subject = subject.trimmed();
+
+        // 兜底：git 自动生成的合并/储藏/回退/变基残留信息，即便混进来也要丢掉。
+        if (isGitOperationCommitSubject(subject))
+            continue;
+        if (seenSubjects.contains(subject))
+            continue;
+        seenSubjects.insert(subject);
+        todayCommits.prepend(subject);
     }
 
     return todayCommits;
@@ -12748,27 +13848,26 @@ void MainWindow::appendGitGoalTableRow(const QString &repoDir, const GitWorkGoal
     const int row = tblGitGoals->rowCount();
     tblGitGoals->insertRow(row);
 
-    static const int kTreeIndentPerLevel = 22;
-    static const int kToggleButtonWidth = 26;
+    const bool isRoot = g.parentId.isEmpty();
+    const bool completed = isGitSubGoalCompleted(g);
+    const Qt::Alignment dateAlign = Qt::AlignVCenter | Qt::AlignCenter;
 
     QWidget *treeLeadCell = new QWidget();
     QHBoxLayout *treeLeadLayout = new QHBoxLayout(treeLeadCell);
     treeLeadLayout->setContentsMargins(0, 0, 0, 0);
     treeLeadLayout->setSpacing(0);
 
-    if (depth > 0) {
-        QWidget *levelIndent = new QWidget();
-        levelIndent->setFixedWidth(depth * kTreeIndentPerLevel);
-        treeLeadLayout->addWidget(levelIndent);
-    }
-
     if (hasChildren) {
         QPushButton *btnToggle = new QPushButton(childrenCollapsed ? QStringLiteral("▶")
                                                                    : QStringLiteral("▼"));
-        btnToggle->setFixedSize(kToggleButtonWidth, 22);
-        btnToggle->setToolTip(childrenCollapsed ? QStringLiteral("展开子目标")
-                                              : QStringLiteral("折叠子目标"));
+        btnToggle->setFixedSize(AppStyle::scaled(22), AppStyle::scaled(22));
         btnToggle->setFlat(true);
+        btnToggle->setCursor(Qt::PointingHandCursor);
+        btnToggle->setFocusPolicy(Qt::NoFocus);
+        btnToggle->setStyleSheet(QStringLiteral(
+            "QPushButton { border: none; background: transparent; color: #6e6e73; }"));
+        btnToggle->setToolTip(childrenCollapsed ? QStringLiteral("展开子目标")
+                                                : QStringLiteral("折叠子目标"));
         const QString goalId = g.id;
         connect(btnToggle, &QPushButton::clicked, this, [this, goalId]() {
             const QString repoDir = cmbGitDir->currentText().trimmed();
@@ -12780,28 +13879,32 @@ void MainWindow::appendGitGoalTableRow(const QString &repoDir, const GitWorkGoal
             }
             refreshGitGoalsTable();
         });
-        treeLeadLayout->addWidget(btnToggle);
-    } else if (depth > 0) {
-        QWidget *toggleAlign = new QWidget();
-        toggleAlign->setFixedWidth(kToggleButtonWidth);
-        treeLeadLayout->addWidget(toggleAlign);
+        treeLeadLayout->addWidget(btnToggle, 0, Qt::AlignCenter);
+        installGitGoalCellContextMenuForwarder(btnToggle);
     }
+    tblGitGoals->setItem(row, GitGoalColTree, makeGitGoalItem(QString(), completed));
+    tblGitGoals->setCellWidget(row, GitGoalColTree, treeLeadCell);
+    installGitGoalCellContextMenuForwarder(treeLeadCell);
 
-    treeLeadLayout->addStretch();
-    tblGitGoals->setCellWidget(row, 0, treeLeadCell);
-
-    QTableWidgetItem *titleItem = new QTableWidgetItem(g.title);
+    QTableWidgetItem *titleItem = makeGitGoalItem(g.title, completed);
     titleItem->setData(Qt::UserRole, g.id);
-    tblGitGoals->setItem(row, 1, titleItem);
+    titleItem->setData(GitGoalTitleDelegate::kDepthRole, depth);
+    if (depth > 0) {
+        const QString parentTitle = gitGoalTitleById(allGoals, g.parentId);
+        titleItem->setToolTip(parentTitle.isEmpty()
+                                  ? g.title
+                                  : QStringLiteral("%1  ·  上级：%2").arg(g.title, parentTitle));
+    }
+    tblGitGoals->setItem(row, GitGoalColTitle, titleItem);
 
-    const bool isRoot = g.parentId.isEmpty();
     if (isRoot) {
         const GitRootProgressInfo progress = calcRootGoalProgress(repoDir, g, allGoals);
         QProgressBar *bar = new QProgressBar();
         bar->setRange(0, 100);
         bar->setValue(qRound(progress.totalPercent));
         bar->setFormat(QStringLiteral("%p%"));
-        bar->setFixedHeight(18);
+        bar->setFixedHeight(AppStyle::scaled(16));
+        bar->setTextVisible(true);
         QString tip = QStringLiteral("综合进度 %1%\n时间进度 %2%")
                           .arg(QString::number(progress.totalPercent, 'f', 1))
                           .arg(QString::number(progress.timePercent, 'f', 1));
@@ -12818,21 +13921,21 @@ void MainWindow::appendGitGoalTableRow(const QString &repoDir, const GitWorkGoal
             tip += QStringLiteral("\n无子任务，进度仅按时间计算");
         }
         bar->setToolTip(tip);
-        tblGitGoals->setCellWidget(row, 2, bar);
-        tblGitGoals->setItem(row, 3, new QTableWidgetItem(QStringLiteral("—")));
+        tblGitGoals->setItem(row, GitGoalColStatus, makeGitGoalItem(QString(), completed));
+        tblGitGoals->setCellWidget(row, GitGoalColStatus, bar);
+        installGitGoalCellContextMenuForwarder(bar);
     } else {
-        tblGitGoals->setItem(row, 2, new QTableWidgetItem(QStringLiteral("—")));
-        const bool hasChildren = gitGoalHasChildren(g.id, allGoals);
-        const int starCount = hasChildren ? gitGoalDisplayDifficulty(g, allGoals)
-                                          : qMax(1, g.difficulty);
-        const int actualDiffLines = (!hasChildren && !repoDir.isEmpty())
+        const bool childHasChildren = gitGoalHasChildren(g.id, allGoals);
+        const int starCount = childHasChildren ? gitGoalDisplayDifficulty(g, allGoals)
+                                               : qMax(1, g.difficulty);
+        const int actualDiffLines = (!childHasChildren && !repoDir.isEmpty())
                                         ? gitGoalActualDiffLines(repoDir, g)
                                         : 0;
         const QString mainBranch = repoDir.isEmpty() ? QString() : resolveGitMainBranch(repoDir);
-        QTableWidgetItem *diffItem = new QTableWidgetItem();
+        QTableWidgetItem *diffItem = makeGitGoalItem(formatDifficultyStars(starCount), completed,
+                                                     Qt::AlignVCenter | Qt::AlignLeft);
         diffItem->setData(Qt::DecorationRole, gitDifficultyStarPixmap(starCount, 14));
-        diffItem->setText(formatDifficultyStars(starCount));
-        if (hasChildren) {
+        if (childHasChildren) {
             diffItem->setToolTip(QStringLiteral("由下级子目标星级相加，合计 %1 星").arg(starCount));
         } else {
             diffItem->setToolTip(
@@ -12847,15 +13950,8 @@ void MainWindow::appendGitGoalTableRow(const QString &repoDir, const GitWorkGoal
                     .arg(kGitGoalLinesPerStar)
                     .arg(kGitGoalMaxAutoStars));
         }
-        tblGitGoals->setItem(row, 3, diffItem);
+        tblGitGoals->setItem(row, GitGoalColStatus, diffItem);
     }
-
-    QString parentDisplay = QStringLiteral("(无)");
-    if (!g.parentId.isEmpty()) {
-        const QString parentTitle = gitGoalTitleById(allGoals, g.parentId);
-        parentDisplay = parentTitle.isEmpty() ? QStringLiteral("(已删除)") : parentTitle;
-    }
-    tblGitGoals->setItem(row, 4, new QTableWidgetItem(parentDisplay));
 
     QString startDisplay;
     if (g.startDate.isEmpty()) {
@@ -12865,27 +13961,36 @@ void MainWindow::appendGitGoalTableRow(const QString &repoDir, const GitWorkGoal
     } else {
         startDisplay = g.startDate;
     }
-    tblGitGoals->setItem(row, 5, new QTableWidgetItem(startDisplay));
-    tblGitGoals->setItem(row, 6, new QTableWidgetItem(g.endDate.isEmpty() ? QStringLiteral("—") : g.endDate));
+    tblGitGoals->setItem(row, GitGoalColStart, makeGitGoalItem(startDisplay, completed, dateAlign));
+
+    const QString endDisplay = g.endDate.isEmpty() ? QStringLiteral("—") : g.endDate;
+    QTableWidgetItem *endItem = makeGitGoalItem(endDisplay, completed, dateAlign);
+    if (!completed && !g.endDate.isEmpty()) {
+        const QDate end = QDate::fromString(g.endDate, QStringLiteral("yyyy-MM-dd"));
+        if (end.isValid() && QDate::currentDate() > end) {
+            endItem->setForeground(QBrush(QColor(QStringLiteral("#d9480f"))));
+            endItem->setToolTip(QStringLiteral("已超过计划结束日期"));
+        }
+    }
+    tblGitGoals->setItem(row, GitGoalColPlanEnd, endItem);
+
     const QString actual = g.actualDate.isEmpty() ? QStringLiteral("—") : g.actualDate;
-    tblGitGoals->setItem(row, 7, new QTableWidgetItem(actual));
+    tblGitGoals->setItem(row, GitGoalColActual, makeGitGoalItem(actual, completed, dateAlign));
+
     const QString branchDisplay = g.branchName.isEmpty() ? QStringLiteral("—") : g.branchName;
-    tblGitGoals->setItem(row, 8, new QTableWidgetItem(branchDisplay));
+    tblGitGoals->setItem(row, GitGoalColBranch, makeGitGoalItem(branchDisplay, completed));
 
     QString remarkDisplay = g.remark.trimmed();
     if (remarkDisplay.isEmpty()) {
         remarkDisplay = QStringLiteral("—");
     } else {
         remarkDisplay.replace(QLatin1Char('\n'), QLatin1Char(' '));
-        if (remarkDisplay.length() > 40) {
-            remarkDisplay = remarkDisplay.left(40) + QStringLiteral("…");
-        }
     }
-    QTableWidgetItem *remarkItem = new QTableWidgetItem(remarkDisplay);
+    QTableWidgetItem *remarkItem = makeGitGoalItem(remarkDisplay, completed);
     if (!g.remark.trimmed().isEmpty()) {
         remarkItem->setToolTip(g.remark.trimmed());
     }
-    tblGitGoals->setItem(row, 9, remarkItem);
+    tblGitGoals->setItem(row, GitGoalColRemark, remarkItem);
 
     applyGitGoalRowBranchHighlight(row, gitGoalBranchHighlight(g));
 }
@@ -12960,7 +14065,7 @@ void MainWindow::applyGitGoalRowBranchHighlight(int row, GitGoalBranchHighlight 
         }
     }
 
-    if (QTableWidgetItem *branchItem = tblGitGoals->item(row, 8)) {
+    if (QTableWidgetItem *branchItem = tblGitGoals->item(row, GitGoalColBranch)) {
         const QString branchText = branchItem->text();
         if (branchText != QStringLiteral("—")) {
             branchItem->setToolTip(branchText + tipSuffix);
@@ -12977,13 +14082,13 @@ void MainWindow::updateGitGoalBranchHighlights() {
         for (int col = 0; col < tblGitGoals->columnCount(); ++col) {
             if (QTableWidgetItem *item = tblGitGoals->item(row, col)) {
                 item->setBackground(QBrush());
-                if (col == 8 && item->text() != QStringLiteral("—")) {
+                if (col == GitGoalColBranch && item->text() != QStringLiteral("—")) {
                     item->setToolTip(QString());
                 }
             }
         }
 
-        QTableWidgetItem *branchItem = tblGitGoals->item(row, 8);
+        QTableWidgetItem *branchItem = tblGitGoals->item(row, GitGoalColBranch);
         if (!branchItem) {
             continue;
         }
@@ -12999,6 +14104,11 @@ void MainWindow::updateGitGoalBranchHighlights() {
 
 void MainWindow::refreshGitGoalsTable() {
     if (!tblGitGoals) return;
+
+    const QString selectedId = gitGoalIdFromRow(tblGitGoals, tblGitGoals->currentRow());
+    const int oldScroll = tblGitGoals->verticalScrollBar()
+                              ? tblGitGoals->verticalScrollBar()->value()
+                              : 0;
 
     const QString repoDir = cmbGitDir ? cmbGitDir->currentText().trimmed() : QString();
     QList<GitWorkGoal> goals = loadGitGoals(repoDir);
@@ -13023,6 +14133,7 @@ void MainWindow::refreshGitGoalsTable() {
         }
     }
 
+    const QSignalBlocker blocker(tblGitGoals);
     tblGitGoals->setRowCount(0);
 
     std::function<void(const QString &, int)> visitGoal;
@@ -13042,26 +14153,21 @@ void MainWindow::refreshGitGoalsTable() {
         }
     };
 
-    int maxDepth = 0;
-    std::function<void(const QString &, int)> measureDepth;
-    measureDepth = [&](const QString &goalId, int depth) {
-        maxDepth = qMax(maxDepth, depth);
-        for (const QString &childId : childrenByParent.value(goalId)) {
-            measureDepth(childId, depth + 1);
-        }
-    };
-    for (const QString &rootId : rootIds) {
-        measureDepth(rootId, 0);
-    }
-
     for (const QString &rootId : rootIds) {
         visitGoal(rootId, 0);
     }
 
-    tblGitGoals->resizeColumnsToContents();
-    const int treeColWidth = 26 + 8 + maxDepth * 22;
-    tblGitGoals->setColumnWidth(0, qMax(40, treeColWidth));
-    tblGitGoals->setColumnWidth(2, 110);
+    if (!selectedId.isEmpty()) {
+        for (int row = 0; row < tblGitGoals->rowCount(); ++row) {
+            if (gitGoalIdFromRow(tblGitGoals, row) == selectedId) {
+                tblGitGoals->setCurrentCell(row, GitGoalColTitle);
+                break;
+            }
+        }
+    }
+    if (tblGitGoals->verticalScrollBar()) {
+        tblGitGoals->verticalScrollBar()->setValue(oldScroll);
+    }
 }
 
 GitWorkGoal *MainWindow::gitGoalById(QList<GitWorkGoal> &goals, const QString &id) {
@@ -13161,14 +14267,159 @@ QString MainWindow::chineseTitleToPinyinSlug(const QString &title) {
     return QStringLiteral("goal-%1").arg(hash % 100000, 5, 10, QChar(QLatin1Char('0')));
 }
 
+QString MainWindow::branchSlugFromTranslation(const QString &translated) const
+{
+    QString namePart = translated.trimmed();
+    const int nl = namePart.indexOf(QLatin1Char('\n'));
+    if (nl >= 0) {
+        namePart = namePart.left(nl).trimmed();
+    }
+    while ((namePart.startsWith(QLatin1Char('"')) && namePart.endsWith(QLatin1Char('"')))
+           || (namePart.startsWith(QLatin1Char('\'')) && namePart.endsWith(QLatin1Char('\'')))
+           || (namePart.startsWith(QLatin1Char('`')) && namePart.endsWith(QLatin1Char('`')))) {
+        if (namePart.size() < 2) {
+            break;
+        }
+        namePart = namePart.mid(1, namePart.size() - 2).trimmed();
+    }
+    QString category;
+    QString stripped;
+    if (splitGoalBranchCategory(namePart, category, stripped)) {
+        namePart = stripped;
+    }
+    const QString slug = slugifyBranchName(namePart);
+    if (slug.isEmpty() || slug == QLatin1String("goal")) {
+        return QString();
+    }
+    return slug;
+}
+
+void MainWindow::startAsyncGoalBranchTranslation(QObject *guard, const QString &title,
+                                                 QLineEdit *txtBranch, QLabel *statusLabel)
+{
+    if (!guard || !txtBranch || !statusLabel) {
+        return;
+    }
+    const QString trimmed = title.trimmed();
+    if (trimmed.isEmpty()) {
+        return;
+    }
+
+    const QPointer<QLineEdit> branchEdit(txtBranch);
+    const QPointer<QLabel> status(statusLabel);
+
+    auto applySlug = [this, branchEdit, status, trimmed](const QString &raw, const QString &source) {
+        if (!branchEdit || !status) {
+            return;
+        }
+        const QString slug = branchSlugFromTranslation(raw);
+        if (slug.isEmpty()) {
+            status->setText(QStringLiteral("翻译结果无效，已使用拼音/离线名称。"));
+            txtGitLog->append(QStringLiteral("[工作目标] 联网翻译结果无效，使用拼音/离线命名。"));
+            return;
+        }
+        const bool userEdited = branchEdit->property("goalBranchUserEdited").toBool();
+        if (!userEdited) {
+            branchEdit->setText(slug);
+        }
+        status->setText(userEdited
+                            ? QStringLiteral("已翻译为 %1（未自动填入，因名称已被修改）").arg(slug)
+                            : QStringLiteral("已翻译为: %1").arg(slug));
+        txtGitLog->append(QStringLiteral("[工作目标] 联网翻译分支名: %1 → %2（%3）")
+                              .arg(trimmed, slug, source));
+    };
+
+    auto failKeepPinyin = [this, status](const QString &error) {
+        if (!status) {
+            return;
+        }
+        status->setText(QStringLiteral("翻译失败，已使用拼音/离线名称。"));
+        txtGitLog->append(QStringLiteral("[工作目标] 联网翻译不可用：%1，使用拼音/离线命名。")
+                              .arg(error));
+    };
+
+    const std::function<void()> startMyMemory =
+        [guard, status, trimmed, applySlug, failKeepPinyin]() {
+            if (!status) {
+                return;
+            }
+            status->setText(QStringLiteral("正在翻译分支名…"));
+            auto *nam = new QNetworkAccessManager(guard);
+            QUrl url(QStringLiteral("https://api.mymemory.translated.net/get"));
+            QUrlQuery query;
+            query.addQueryItem(QStringLiteral("q"), trimmed);
+            query.addQueryItem(QStringLiteral("langpair"), QStringLiteral("zh-CN|en"));
+            url.setQuery(query);
+
+            QNetworkRequest request(url);
+            request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("LinuxHelper/1.0"));
+#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
+            request.setTransferTimeout(8000);
+#endif
+            QNetworkReply *reply = nam->get(request);
+            if (auto *dlg = qobject_cast<QDialog *>(guard)) {
+                connect(dlg, &QDialog::finished, reply, [reply]() { reply->abort(); });
+            }
+            connect(reply, &QNetworkReply::finished, guard, [reply, applySlug, failKeepPinyin]() {
+                reply->deleteLater();
+                if (reply->error() == QNetworkReply::OperationCanceledError) {
+                    return;
+                }
+                if (reply->error() != QNetworkReply::NoError) {
+                    failKeepPinyin(reply->errorString());
+                    return;
+                }
+                const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
+                const QString translated = doc.object()
+                                               .value(QStringLiteral("responseData"))
+                                               .toObject()
+                                               .value(QStringLiteral("translatedText"))
+                                               .toString()
+                                               .trimmed();
+                if (translated.isEmpty()) {
+                    failKeepPinyin(QStringLiteral("备用翻译接口返回空结果"));
+                    return;
+                }
+                applySlug(translated, QStringLiteral("MyMemory"));
+            });
+        };
+
+    if (DeepSeekClient::apiKey().isEmpty()) {
+        startMyMemory();
+        return;
+    }
+
+    statusLabel->setText(QStringLiteral("正在用 DeepSeek 翻译分支名…"));
+    auto *translator = new DeepSeekClient(guard);
+    if (auto *dlg = qobject_cast<QDialog *>(guard)) {
+        connect(dlg, &QDialog::finished, translator, &DeepSeekClient::abort);
+    }
+    connect(translator, &DeepSeekClient::chatFinished, guard,
+            [applySlug](const QString &content) {
+                applySlug(content, QStringLiteral("DeepSeek"));
+            });
+    connect(translator, &DeepSeekClient::chatFailed, guard,
+            [startMyMemory, status](const QString &) {
+                if (status) {
+                    status->setText(QStringLiteral("DeepSeek 不可用，改用备用翻译…"));
+                }
+                startMyMemory();
+            });
+    translator->chat(
+        QStringLiteral("You convert a software work-item title into a short git branch slug.\n"
+                       "Reply with ONLY the slug: lowercase English words separated by hyphens.\n"
+                       "Do not include feature/ or fix/ prefixes.\n"
+                       "Use 2 to 6 words. No quotes, punctuation, or explanation."),
+        trimmed);
+}
+
 QString MainWindow::translateGoalTitleToEnglish(const QString &title)
 {
     const QString trimmed = title.trimmed();
     if (trimmed.isEmpty()) {
         return QString();
     }
-    // Offline only: avoid sync HTTP / QEventLoop that can freeze the UI for up to 8s.
-    txtGitLog->append(QStringLiteral("[工作目标] 使用拼音/离线命名分支。"));
+    // Offline fallback only. Live translation is async in the start-goal dialog.
     return chineseTitleToPinyinSlug(trimmed);
 }
 
@@ -13509,6 +14760,10 @@ bool MainWindow::promptGitGoalStartDialog(const QString &goalTitle, QString &bra
     lblPreview->setWordWrap(true);
     lblPreview->setStyleSheet(QStringLiteral("color: #1565c0; font-weight: bold;"));
 
+    QLabel *lblTranslateStatus = new QLabel();
+    lblTranslateStatus->setWordWrap(true);
+    lblTranslateStatus->setStyleSheet(QStringLiteral("color: #546e7a;"));
+
     auto selectedCategory = [&]() -> QString {
         return rdFix->isChecked() ? QStringLiteral("fix") : QStringLiteral("feature");
     };
@@ -13535,6 +14790,7 @@ bool MainWindow::promptGitGoalStartDialog(const QString &goalTitle, QString &bra
     layout->addWidget(new QLabel(QStringLiteral("分支名称:")));
     layout->addWidget(txtBranch);
     layout->addWidget(lblPreview);
+    layout->addWidget(lblTranslateStatus);
 
     QHBoxLayout *btnLayout = new QHBoxLayout();
     btnLayout->addWidget(btnConfirmBranch);
@@ -13552,16 +14808,22 @@ bool MainWindow::promptGitGoalStartDialog(const QString &goalTitle, QString &bra
         }
     }
 
-    QApplication::setOverrideCursor(Qt::WaitCursor);
-    const QString suggested = suggestBranchNameFromTitle(goalTitle);
-    QApplication::restoreOverrideCursor();
+    txtBranch->setProperty("goalBranchUserEdited", false);
+    connect(txtBranch, &QLineEdit::textEdited, &dlg, [txtBranch]() {
+        txtBranch->setProperty("goalBranchUserEdited", true);
+    });
 
-    if (!existingNamePart.isEmpty()) {
-        txtBranch->setText(existingNamePart);
-    } else {
-        txtBranch->setText(suggested);
+    QString initialName = existingNamePart.trimmed();
+    if (initialName.isEmpty()) {
+        initialName = gitGoalTitleHasCjk(goalTitle) ? chineseTitleToPinyinSlug(goalTitle)
+                                                    : slugifyBranchName(goalTitle);
     }
+    txtBranch->setText(initialName);
     updatePreview();
+
+    if (branchName.trimmed().isEmpty() && gitGoalTitleHasCjk(goalTitle)) {
+        startAsyncGoalBranchTranslation(&dlg, goalTitle, txtBranch, lblTranslateStatus);
+    }
 
     connect(txtBranch, &QLineEdit::textChanged, &dlg, updatePreview);
     connect(rdFeature, &QRadioButton::toggled, &dlg, updatePreview);
@@ -13602,11 +14864,92 @@ bool MainWindow::editGitWorkGoalDialog(GitWorkGoal &goal, const QList<GitWorkGoa
     QLineEdit *txtTitle = new QLineEdit(goal.title);
     QComboBox *cmbParent = new QComboBox();
     NoWheelFilter::install(cmbParent);
+    cmbParent->setMaxVisibleItems(20);
     cmbParent->addItem(QStringLiteral("(无)"), QString());
-    for (const GitWorkGoal &g : allGoals) {
-        if (g.id == excludeGoalId) continue;
-        cmbParent->addItem(g.title, g.id);
+
+    QSet<QString> excludedIds;
+    if (!excludeGoalId.isEmpty()) {
+        excludedIds.insert(excludeGoalId);
+        QStringList descendantIds;
+        collectGitGoalDescendantIds(excludeGoalId, allGoals, descendantIds);
+        for (const QString &id : descendantIds) {
+            excludedIds.insert(id);
+        }
     }
+
+    QSet<QString> knownIds;
+    QHash<QString, QStringList> childrenByParent;
+    QStringList rootIds;
+    for (const GitWorkGoal &g : allGoals) {
+        knownIds.insert(g.id);
+    }
+    for (const GitWorkGoal &g : allGoals) {
+        if (g.parentId.isEmpty() || !knownIds.contains(g.parentId)) {
+            rootIds.append(g.id);
+        } else {
+            childrenByParent[g.parentId].append(g.id);
+        }
+    }
+
+    auto ancestorPathText = [&](const GitWorkGoal &node) -> QString {
+        QStringList parts;
+        parts.prepend(node.title);
+        QString pid = node.parentId;
+        QSet<QString> seen;
+        seen.insert(node.id);
+        while (!pid.isEmpty() && !seen.contains(pid)) {
+            seen.insert(pid);
+            const GitWorkGoal *p = gitGoalById(allGoals, pid);
+            if (!p) {
+                break;
+            }
+            parts.prepend(p->title);
+            pid = p->parentId;
+        }
+        return parts.join(QStringLiteral(" / "));
+    };
+
+    QSet<QString> addedIds;
+    std::function<void(const QString &, const QString &, bool, bool)> addGoalItem;
+    addGoalItem = [&](const QString &goalId, const QString &prefix, bool isLast, bool isRoot) {
+        if (addedIds.contains(goalId)) {
+            return;
+        }
+        addedIds.insert(goalId);
+        const GitWorkGoal *g = gitGoalById(allGoals, goalId);
+        if (!g) {
+            return;
+        }
+
+        QString childPrefix;
+        if (isRoot) {
+            childPrefix.clear();
+        } else {
+            childPrefix = prefix + (isLast ? QStringLiteral("　 ") : QStringLiteral("│ "));
+        }
+        if (!excludedIds.contains(goalId)) {
+            const QString label = isRoot
+                                      ? g->title
+                                      : prefix + (isLast ? QStringLiteral("└ ") : QStringLiteral("├ "))
+                                            + g->title;
+            cmbParent->addItem(label, g->id);
+            cmbParent->setItemData(cmbParent->count() - 1, ancestorPathText(*g), Qt::ToolTipRole);
+        }
+
+        const QStringList children = childrenByParent.value(goalId);
+        for (int i = 0; i < children.size(); ++i) {
+            addGoalItem(children.at(i), childPrefix, i == children.size() - 1, false);
+        }
+    };
+    for (const QString &rootId : rootIds) {
+        addGoalItem(rootId, QString(), true, true);
+    }
+    for (const GitWorkGoal &g : allGoals) {
+        if (!addedIds.contains(g.id)) {
+            addGoalItem(g.id, QString(), true, true);
+        }
+    }
+
     if (goal.parentId.isEmpty()) {
         cmbParent->setCurrentIndex(0);
     } else {
@@ -13744,8 +15087,9 @@ bool MainWindow::editGitWorkGoalDialog(GitWorkGoal &goal, const QList<GitWorkGoa
     }
 
     const QString parentId = cmbParent->currentData().toString();
-    if (!excludeGoalId.isEmpty() && parentId == excludeGoalId) {
-        QMessageBox::warning(this, QStringLiteral("工作目标"), QStringLiteral("不能将目标自身设为父目标。"));
+    if (!parentId.isEmpty() && excludedIds.contains(parentId)) {
+        QMessageBox::warning(this, QStringLiteral("工作目标"),
+                             QStringLiteral("不能将目标自身或其下级设为父目标。"));
         return false;
     }
 
@@ -13840,9 +15184,10 @@ void MainWindow::onGitGoalStartClicked() {
         return;
     }
 
-    QTableWidgetItem *idItem = tblGitGoals->item(row, 1);
-    if (!idItem) return;
-    const QString goalId = idItem->data(Qt::UserRole).toString();
+    const QString goalId = gitGoalIdFromRow(tblGitGoals, row);
+    if (goalId.isEmpty()) {
+        return;
+    }
 
     QList<GitWorkGoal> goals = loadGitGoals(repoDir);
     GitWorkGoal *goal = gitGoalById(goals, goalId);
@@ -13903,8 +15248,35 @@ void MainWindow::onGitGoalRowDoubleClicked(int row, int column) {
     if (row < 0 || !tblGitGoals) {
         return;
     }
+    tblGitGoals->setCurrentCell(row, GitGoalColTitle);
+    onGitGoalEditClicked();
+}
 
-    QTableWidgetItem *branchItem = tblGitGoals->item(row, 8);
+void MainWindow::installGitGoalCellContextMenuForwarder(QWidget *widget)
+{
+    if (!widget) {
+        return;
+    }
+    widget->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(widget, &QWidget::customContextMenuRequested, this, [this, widget](const QPoint &pos) {
+        if (!tblGitGoals) {
+            return;
+        }
+        onGitGoalContextMenu(widget->mapTo(tblGitGoals->viewport(), pos));
+    });
+    if (!qobject_cast<QPushButton *>(widget)) {
+        widget->setProperty("gitGoalCellEdit", true);
+        widget->installEventFilter(this);
+    }
+}
+
+void MainWindow::switchGitGoalTargetBranchFromRow(int row)
+{
+    if (row < 0 || !tblGitGoals) {
+        return;
+    }
+
+    QTableWidgetItem *branchItem = tblGitGoals->item(row, GitGoalColBranch);
     if (!branchItem) {
         return;
     }
@@ -13923,6 +15295,113 @@ void MainWindow::onGitGoalRowDoubleClicked(int row, int column) {
                           .arg(branch));
 }
 
+void MainWindow::copyGitGoalSelection()
+{
+    if (!tblGitGoals) {
+        return;
+    }
+
+    QList<QTableWidgetSelectionRange> ranges = tblGitGoals->selectedRanges();
+    if (ranges.isEmpty()) {
+        const int row = tblGitGoals->currentRow();
+        if (row < 0) {
+            return;
+        }
+        ranges.append(QTableWidgetSelectionRange(row, GitGoalColTitle, row, GitGoalColRemark));
+    }
+
+    QStringList lines;
+    for (const QTableWidgetSelectionRange &range : ranges) {
+        for (int row = range.topRow(); row <= range.bottomRow(); ++row) {
+            QStringList cols;
+            const int left = qMax(range.leftColumn(), static_cast<int>(GitGoalColTitle));
+            const int right = qMin(range.rightColumn(), static_cast<int>(GitGoalColRemark));
+            for (int col = left; col <= right; ++col) {
+                if (col == GitGoalColTree) {
+                    continue;
+                }
+                QString text;
+                if (col == GitGoalColStatus) {
+                    if (auto *bar = qobject_cast<QProgressBar *>(tblGitGoals->cellWidget(row, col))) {
+                        text = QStringLiteral("%1%").arg(bar->value());
+                    }
+                }
+                if (text.isEmpty()) {
+                    const QTableWidgetItem *item = tblGitGoals->item(row, col);
+                    text = item ? item->text() : QString();
+                }
+                cols << text;
+            }
+            if (!cols.isEmpty()) {
+                lines << cols.join(QLatin1Char('\t'));
+            }
+        }
+    }
+
+    if (!lines.isEmpty()) {
+        QGuiApplication::clipboard()->setText(lines.join(QLatin1Char('\n')));
+    }
+}
+
+void MainWindow::onGitGoalContextMenu(const QPoint &pos)
+{
+    if (!tblGitGoals) {
+        return;
+    }
+
+    const QModelIndex index = tblGitGoals->indexAt(pos);
+    if (index.isValid()) {
+        tblGitGoals->setCurrentCell(index.row(), GitGoalColTitle);
+    }
+
+    const int row = index.isValid() ? index.row() : tblGitGoals->currentRow();
+    const QString goalId = gitGoalIdFromRow(tblGitGoals, row);
+    const bool hasRow = !goalId.isEmpty();
+
+    QString branch;
+    if (hasRow) {
+        if (const QTableWidgetItem *branchItem = tblGitGoals->item(row, GitGoalColBranch)) {
+            branch = branchItem->text().trimmed();
+            if (branch == QStringLiteral("—")) {
+                branch.clear();
+            }
+        }
+    }
+
+    QMenu menu(this);
+    QAction *copyAction = menu.addAction(QStringLiteral("复制"));
+    copyAction->setEnabled(hasRow || !tblGitGoals->selectedRanges().isEmpty());
+    menu.addSeparator();
+    QAction *editAction = menu.addAction(QStringLiteral("编辑目标"));
+    QAction *startAction = menu.addAction(QStringLiteral("目标开始"));
+    QAction *addAction = menu.addAction(QStringLiteral("添加目标"));
+    QAction *deleteAction = menu.addAction(QStringLiteral("删除目标"));
+    editAction->setEnabled(hasRow);
+    startAction->setEnabled(hasRow);
+    deleteAction->setEnabled(hasRow);
+
+    QAction *switchBranchAction = nullptr;
+    if (!branch.isEmpty()) {
+        menu.addSeparator();
+        switchBranchAction = menu.addAction(QStringLiteral("切换到分支 %1").arg(branch));
+    }
+
+    QAction *selected = menu.exec(tblGitGoals->viewport()->mapToGlobal(pos));
+    if (selected == copyAction) {
+        copyGitGoalSelection();
+    } else if (selected == editAction) {
+        onGitGoalEditClicked();
+    } else if (selected == startAction) {
+        onGitGoalStartClicked();
+    } else if (selected == addAction) {
+        onGitGoalAddClicked();
+    } else if (selected == deleteAction) {
+        onGitGoalDeleteClicked();
+    } else if (switchBranchAction && selected == switchBranchAction) {
+        switchGitGoalTargetBranchFromRow(row);
+    }
+}
+
 void MainWindow::onGitGoalEditClicked() {
     const QString repoDir = cmbGitDir->currentText().trimmed();
     if (repoDir.isEmpty()) {
@@ -13936,9 +15415,10 @@ void MainWindow::onGitGoalEditClicked() {
         return;
     }
 
-    QTableWidgetItem *idItem = tblGitGoals->item(row, 1);
-    if (!idItem) return;
-    const QString goalId = idItem->data(Qt::UserRole).toString();
+    const QString goalId = gitGoalIdFromRow(tblGitGoals, row);
+    if (goalId.isEmpty()) {
+        return;
+    }
 
     QList<GitWorkGoal> goals = loadGitGoals(repoDir);
     for (int i = 0; i < goals.size(); ++i) {
@@ -13968,9 +15448,10 @@ void MainWindow::onGitGoalDeleteClicked() {
         return;
     }
 
-    QTableWidgetItem *idItem = tblGitGoals->item(row, 1);
-    if (!idItem) return;
-    const QString goalId = idItem->data(Qt::UserRole).toString();
+    const QString goalId = gitGoalIdFromRow(tblGitGoals, row);
+    if (goalId.isEmpty()) {
+        return;
+    }
 
     QList<GitWorkGoal> goals = loadGitGoals(repoDir);
     const QString title = gitGoalTitleById(goals, goalId);
@@ -13978,21 +15459,55 @@ void MainWindow::onGitGoalDeleteClicked() {
         return;
     }
 
-    if (QMessageBox::question(this, "删除工作目标",
-                              QString("确定删除目标「%1」吗？\n其子目标将变为无父目标。").arg(title),
+    QStringList descendantIds;
+    collectGitGoalDescendantIds(goalId, goals, descendantIds);
+
+    QString confirmText = QStringLiteral("确定删除目标「%1」吗？").arg(title);
+    if (!descendantIds.isEmpty()) {
+        QStringList descendantTitles;
+        for (const QString &id : descendantIds) {
+            const QString childTitle = gitGoalTitleById(goals, id);
+            if (!childTitle.isEmpty()) {
+                descendantTitles.append(childTitle);
+            }
+        }
+        confirmText += QStringLiteral("\n将同时删除其下属的 %1 个子目标：\n· %2")
+                           .arg(descendantIds.size())
+                           .arg(descendantTitles.join(QStringLiteral("\n· ")));
+    }
+
+    if (QMessageBox::question(this, QStringLiteral("删除工作目标"),
+                              confirmText,
                               QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes) {
         return;
     }
 
+    QSet<QString> removeIds;
+    removeIds.insert(goalId);
+    for (const QString &id : descendantIds) {
+        removeIds.insert(id);
+    }
+
     QList<GitWorkGoal> updated;
-    for (GitWorkGoal g : goals) {
-        if (g.id == goalId) continue;
-        if (g.parentId == goalId) g.parentId.clear();
+    for (const GitWorkGoal &g : goals) {
+        if (removeIds.contains(g.id)) {
+            continue;
+        }
         updated.append(g);
     }
     saveGitGoals(repoDir, updated);
+
+    QSet<QString> &collapsed = gitGoalCollapsedIdsForRepo(repoDir);
+    collapsed.subtract(removeIds);
+
     refreshGitGoalsTable();
-    txtGitLog->append(QString("[工作目标] 已删除: %1").arg(title));
+    if (descendantIds.isEmpty()) {
+        txtGitLog->append(QStringLiteral("[工作目标] 已删除: %1").arg(title));
+    } else {
+        txtGitLog->append(QStringLiteral("[工作目标] 已删除: %1（含 %2 个子目标）")
+                              .arg(title)
+                              .arg(descendantIds.size()));
+    }
 }
 
 void MainWindow::ensureSimHeartbeatItem(QTableWidget *table, int row)
@@ -14201,6 +15716,11 @@ void MainWindow::setupRegisterTable(QTableWidget *table) {
                                      << QStringLiteral("寄存器格式")
                                      << QStringLiteral("回读地址"));
     table->horizontalHeader()->setStretchLastSection(true);
+    // 设计稿列宽（缩放时按比例换算，保证放大/缩小后列宽跟着变）
+    const QList<int> baseWidths = {60, 50, 120, 80, 70};
+    table->setProperty("uiBaseColWidths", QVariant::fromValue(baseWidths));
+    for (int col = 0; col < baseWidths.size() && col < table->columnCount(); ++col)
+        table->setColumnWidth(col, AppStyle::scaled(baseWidths.at(col)));
     table->setSelectionBehavior(QAbstractItemView::SelectRows);
     table->setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed);
     table->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -14284,6 +15804,9 @@ void MainWindow::setupSimulatorRegisterTable(QTableWidget *table) {
     table->setColumnWidth(SimRegisterCol::Description, 150);
     table->setColumnWidth(SimRegisterCol::Value, 100);
     table->setColumnWidth(SimRegisterCol::Heartbeat, 44);
+    // 设计稿列宽，随界面缩放同步换算；描述列保持 Stretch
+    const QList<int> simBaseWidths = {40, 50, 70, 150, 100, 44};
+    table->setProperty("uiBaseColWidths", QVariant::fromValue(simBaseWidths));
     if (QTableWidgetItem *hbHeader = table->horizontalHeaderItem(SimRegisterCol::Heartbeat)) {
         hbHeader->setToolTip(QStringLiteral("勾选后将该寄存器（含多字长占用）标为心跳，可在日志区关闭其通讯显示"));
     }
@@ -14429,8 +15952,16 @@ void MainWindow::onSimTableRowChanged(int row, int column)
     QString valStr = valueItem->text();
     bool ok = false;
     quint16 val = 0;
-    
+
     QString fmt = simTableFormats.value(table).value(row, "Unsigned");
+    if (fmt != QLatin1String("String") && fmt != QLatin1String("ASCII - Hex")) {
+        const QString evaluated = NumericExpr::evaluateIfExpr(valStr);
+        if (evaluated != valStr) {
+            valStr = evaluated;
+            const QSignalBlocker blocker(table);
+            valueItem->setText(valStr);
+        }
+    }
 
     auto refreshSameAddressRows = [this, table, addr]() {
         for (int r = 0; r < table->rowCount(); ++r) {
@@ -16538,7 +18069,7 @@ void MainWindow::onTcpConnectClicked()
         quint16 port = txtTcpLocalPort->text().toUShort();
         if (tcpServer->listen(QHostAddress::Any, port)) {
             lblTcpStatus->setText("正在监听...");
-            lblTcpStatus->setStyleSheet("color: green; font-weight: bold;");
+            AppStyle::setTextTone(lblTcpStatus, AppStyle::Green);
             btnTcpConnect->setEnabled(false);
             btnTcpDisconnect->setEnabled(true);
             cmbTcpMode->setEnabled(false);
@@ -16577,7 +18108,7 @@ void MainWindow::onTcpDisconnectClicked()
     btnTcpSend->setText("发送");
     
     lblTcpStatus->setText("未运行");
-    lblTcpStatus->setStyleSheet("color: red; font-weight: bold;");
+    AppStyle::setTextTone(lblTcpStatus, AppStyle::Red);
     btnTcpConnect->setEnabled(true);
     btnTcpDisconnect->setEnabled(false);
     cmbTcpMode->setEnabled(true);
@@ -16594,13 +18125,13 @@ void MainWindow::onTcpServerNewConnection()
     connect(tcpAssistantSocket, &QTcpSocket::readyRead, this, &MainWindow::onTcpReadyRead);
     
     lblTcpStatus->setText(QString("已连接: %1").arg(tcpAssistantSocket->peerAddress().toString()));
-    lblTcpStatus->setStyleSheet("color: green; font-weight: bold;");
+    AppStyle::setTextTone(lblTcpStatus, AppStyle::Green);
 }
 
 void MainWindow::onTcpClientConnected()
 {
     lblTcpStatus->setText("已连接到服务器");
-    lblTcpStatus->setStyleSheet("color: green; font-weight: bold;");
+    AppStyle::setTextTone(lblTcpStatus, AppStyle::Green);
 }
 
 void MainWindow::onTcpClientDisconnected()
@@ -16610,7 +18141,7 @@ void MainWindow::onTcpClientDisconnected()
         lblTcpStatus->setStyleSheet("color: blue; font-weight: bold;");
     } else {
         lblTcpStatus->setText("连接断开");
-        lblTcpStatus->setStyleSheet("color: red; font-weight: bold;");
+        AppStyle::setTextTone(lblTcpStatus, AppStyle::Red);
         btnTcpConnect->setEnabled(true);
         btnTcpDisconnect->setEnabled(false);
         cmbTcpMode->setEnabled(true);
@@ -16643,24 +18174,32 @@ QWidget* MainWindow::createPerformancePage()
     QVBoxLayout *layout = new QVBoxLayout(page);
 
     QLabel *header = new QLabel("电脑性能实时监控器");
-    header->setStyleSheet("font-size: 18px; font-weight: bold; color: #333; margin-bottom: 10px;");
+    header->setStyleSheet("font-size: 17px; font-weight: 600; color: #1d1d1f; margin-bottom: 4px;");
     layout->addWidget(header);
 
-    layout->addWidget(btnTogglePerfMonitor);
+    QHBoxLayout *toggleRow = new QHBoxLayout();
+    toggleRow->addWidget(btnTogglePerfMonitor);
+    toggleRow->addStretch();
+    layout->addLayout(toggleRow);
 
     QGroupBox *chartGroup = new QGroupBox("监控图表");
     QGridLayout *grid = new QGridLayout(chartGroup);
-    
+    grid->setHorizontalSpacing(14);
+    grid->setVerticalSpacing(8);
+
     grid->addWidget(lblLocalCpu, 0, 0);
     grid->addWidget(chartLocalCpu, 1, 0);
-    
+
     grid->addWidget(lblLocalMem, 0, 1);
     grid->addWidget(chartLocalMem, 1, 1);
-    
-    layout->addWidget(chartGroup);
+    grid->setRowStretch(1, 1);
 
-    layout->addWidget(new QLabel("异常日志 (当系统负载过高导致卡顿时，将记录可能的原因):"));
-    layout->addWidget(txtPerfLog);
+    layout->addWidget(chartGroup, 1);
+
+    QLabel *logHint = new QLabel("异常日志 (当系统负载过高导致卡顿时，将记录可能的原因):");
+    logHint->setStyleSheet("color: #6e6e73; font-size: 12px;");
+    layout->addWidget(logHint);
+    layout->addWidget(txtPerfLog, 1);
 
     return page;
 }
@@ -16675,7 +18214,8 @@ void MainWindow::onPerformanceMonitorToggled(bool checked)
 {
     if (checked) {
         btnTogglePerfMonitor->setText("停止监控");
-        btnTogglePerfMonitor->setStyleSheet("font-weight: bold; min-height: 40px; background-color: #ffcccc;");
+        AppStyle::danger(btnTogglePerfMonitor);
+        btnTogglePerfMonitor->setMinimumHeight(40);
         txtPerfLog->append(QString("[%1] 性能监控已开始...").arg(QDateTime::currentDateTime().toString("HH:mm:ss")));
         hasLastPerfSample = false;
         perfTimer->start();

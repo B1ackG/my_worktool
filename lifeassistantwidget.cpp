@@ -63,10 +63,10 @@ LifeAssistantWidget::LifeAssistantWidget(QWidget *parent)
     sidebarList->setFixedWidth(180);
     sidebarList->setIconSize(QSize(32, 32));
     sidebarList->setStyleSheet(
-        "QListWidget { background-color: #eef2f6; border: none; border-right: 1px solid #d5dde5; outline: 0; color: #334155; padding: 8px 0; }"
-        "QListWidget::item { height: 44px; margin: 2px 8px; padding-left: 12px; border-radius: 6px; }"
-        "QListWidget::item:hover { background-color: #e2e8f0; color: #0f172a; }"
-        "QListWidget::item:selected { background-color: #dbeafe; color: #1d4ed8; font-weight: 600; }"
+        "QListWidget { background-color: #f2f2f7; border: none; border-right: 1px solid #e4e4e9; outline: 0; color: #3a3a3c; padding: 10px 8px; }"
+        "QListWidget::item { height: 36px; margin: 1px 0; padding-left: 12px; border-radius: 8px; }"
+        "QListWidget::item:hover { background-color: #e6e6ec; color: #1d1d1f; }"
+        "QListWidget::item:selected { background-color: #007aff; color: #ffffff; font-weight: 600; }"
     );
     
     QListWidgetItem *itemWork = new QListWidgetItem("💼 工作助手");
@@ -99,7 +99,7 @@ LifeAssistantWidget::LifeAssistantWidget(QWidget *parent)
     
     QPushButton *workQueryBtn = new QPushButton("🚀 开始查询");
     workQueryBtn->setMinimumHeight(35);
-    workQueryBtn->setStyleSheet("background-color: #2e7d32; color: white; border-radius: 4px; padding: 0 15px;");
+    workQueryBtn->setStyleSheet("background-color: #007aff; color: white; border: 1px solid #007aff; border-radius: 8px; padding: 0 15px; font-weight: 600;");
     
     workSearchH->addWidget(new QLabel("地区:"));
     workSearchH->addWidget(provinceCombo, 1);
@@ -284,7 +284,7 @@ LifeAssistantWidget::LifeAssistantWidget(QWidget *parent)
     focusInfoLabel = new QLabel("窗口: 正在检测...");
     processNameLabel = new QLabel("进程: 正在检测...");
     pickBtn = new QPushButton("捕获当前程序 (5s)");
-    pickBtn->setStyleSheet("background-color: #2196F3; color: white;");
+    pickBtn->setStyleSheet("background-color: #007aff; color: white; border: 1px solid #007aff; border-radius: 8px; font-weight: 600;");
     topH->addWidget(focusInfoLabel, 2);
     topH->addWidget(processNameLabel, 1);
     topH->addWidget(pickBtn, 1);
@@ -352,7 +352,7 @@ LifeAssistantWidget::LifeAssistantWidget(QWidget *parent)
     workDayLabel = new QLabel("节假日状态同步中...");
     QPushButton *saveBtn = new QPushButton("✅ 保存所有设置并生效");
     saveBtn->setFixedHeight(50);
-    saveBtn->setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold;");
+    saveBtn->setStyleSheet("background-color: #007aff; color: white; border: 1px solid #007aff; border-radius: 8px; font-weight: 600;");
 
     QHBoxLayout *fH = new QHBoxLayout();
     fatigueCheck = new QCheckBox("开启疲劳提醒");

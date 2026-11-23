@@ -65,9 +65,12 @@ QuickerBindingDialog::QuickerBindingDialog(InputQuickerManager *manager, QWidget
     presetCombo->addItem(QStringLiteral("上一工作区"), QStringLiteral("workspace_prev"));
     presetCombo->addItem(QStringLiteral("下一工作区"), QStringLiteral("workspace_next"));
     presetCombo->addItem(QStringLiteral("活动概览"), QStringLiteral("activities_overview"));
-    presetCombo->addItem(QStringLiteral("左右分屏 (按住拖动)"), QStringLiteral("window_snap_horizontal"));
+    presetCombo->addItem(QStringLiteral("显示桌面"), QStringLiteral("show_desktop"));
+    presetCombo->addItem(QStringLiteral("四向分屏 (按住拖动)"), QStringLiteral("window_snap_horizontal"));
     presetCombo->addItem(QStringLiteral("窗口分屏左"), QStringLiteral("window_snap_left"));
     presetCombo->addItem(QStringLiteral("窗口分屏右"), QStringLiteral("window_snap_right"));
+    presetCombo->addItem(QStringLiteral("窗口分屏上"), QStringLiteral("window_snap_up"));
+    presetCombo->addItem(QStringLiteral("窗口分屏下"), QStringLiteral("window_snap_down"));
     presetCombo->addItem(QStringLiteral("音量增加"), QStringLiteral("volume_up"));
     presetCombo->addItem(QStringLiteral("音量减少"), QStringLiteral("volume_down"));
     presetCombo->addItem(QStringLiteral("静音"), QStringLiteral("mute"));
@@ -594,7 +597,7 @@ QString QuickerBindingDialog::triggerSummary(const QJsonObject &trigger) const
         return QStringLiteral("当前: 鼠标键 %1").arg(trigger.value(QStringLiteral("code")).toString());
     }
     if (type == QStringLiteral("button_hold_drag")) {
-        return QStringLiteral("当前: 按住 %1 左右拖动分屏")
+        return QStringLiteral("当前: 按住 %1 左/右/上分屏，向下显示桌面")
             .arg(trigger.value(QStringLiteral("code")).toString());
     }
     if (type == QStringLiteral("wheel")) {
