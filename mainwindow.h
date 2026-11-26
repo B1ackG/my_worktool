@@ -276,6 +276,9 @@ private slots:
     void onGitWorktreeManageClicked();
     void onGitWorktreeRevisionClicked();
     void onGitRefreshLogClicked();
+    void onGitCherryPickClicked();
+    void onGitCherryPickContinueClicked();
+    void onGitCherryPickAbortClicked();
     void onGitResetClicked();
     void onGitSoftResetClicked();   // <--- 新增
     void onGitCopyForDailyReportClicked();
@@ -581,6 +584,7 @@ private:
     QSpinBox *spinGitDiffIntervalMinutes;
     QComboBox *cmbGitHistory;
     QPushButton *btnGitRefreshLog;
+    QPushButton *btnGitCherryPick = nullptr;
     QPushButton *btnGitReset;
     QPushButton *btnGitSoftReset; // <--- 新增
     QTextEdit *txtGitLog;
@@ -800,7 +804,10 @@ private:
     void offerGitNetworkRetry(const QString &reason);
     void refreshGitBranchesLocal();
     bool runGitLoggedInDir(const QString &workDir, const QStringList &args, int timeoutMs = 30000);
+    bool gitRevExists(const QString &workDir, const QString &rev) const;
     bool gitRebaseInProgress(const QString &workDir) const;
+    bool gitSequencerInProgress(const QString &workDir, QString *kindOut = nullptr) const;
+    bool gitCommitIsAncestorOfHead(const QString &workDir, const QString &commit) const;
     int gitMainUniqueCommitCount(const QString &repoDir, const QString &featureBranch) const;
     QStringList gitMainUniqueCommitLines(const QString &repoDir, const QString &featureBranch,
                                          int maxLines = 8) const;

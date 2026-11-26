@@ -84,6 +84,7 @@
 #include <QtMath>
 #include <QProgressBar>
 #include <QStyledItemDelegate>
+#include <QIcon>
 #include <QStatusBar>
 #include <QStandardPaths>
 #include <QLibraryInfo>
@@ -121,6 +122,30 @@ enum GitGoalCol {
     GitGoalColCount
 };
 
+// 下拉框默认会按最长条目撑开，最大化窗口时整页跟着出现横向滚动条。
+void makeComboFitWidth(QComboBox *cmb, int minChars = 12)
+{
+    if (!cmb)
+        return;
+    cmb->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    cmb->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    cmb->setMinimumContentsLength(minChars);
+}
+
+QGridLayout *makeEqualButtonGrid(const QList<QWidget *> &widgets, int columns)
+{
+    auto *grid = new QGridLayout();
+    grid->setContentsMargins(0, 0, 0, 0);
+    grid->setHorizontalSpacing(6);
+    grid->setVerticalSpacing(6);
+    for (int i = 0; i < widgets.size(); ++i)
+        grid->addWidget(widgets.at(i), i / columns, i % columns);
+    const int cols = qMin(columns, qMax(1, widgets.size()));
+    for (int c = 0; c < cols; ++c)
+        grid->setColumnStretch(c, 1);
+    return grid;
+}
+
 bool gitGoalTitleHasCjk(const QString &title)
 {
     for (const QChar &c : title) {
@@ -134,9 +159,76 @@ bool gitGoalTitleHasCjk(const QString &title)
     return false;
 }
 
-class GitGoalTitleDelegate : public QStyledItemDelegate {
+QBrush gitGoalItemBackgroundBrush(const QModelIndex &index)
+{
+    const QVariant value = index.data(Qt::BackgroundRole);
+    if (!value.isValid()) {
+        return {};
+    }
+    if (value.canConvert<QBrush>()) {
+        return qvariant_cast<QBrush>(value);
+    }
+    if (value.canConvert<QColor>()) {
+        return QBrush(qvariant_cast<QColor>(value));
+    }
+    return {};
+}
+
+void paintGitGoalSelectedStripe(QPainter *painter, const QStyleOptionViewItem &opt,
+                                const QBrush &bg)
+{
+    painter->fillRect(QRect(opt.rect.x(), opt.rect.y(), AppStyle::scaled(4), opt.rect.height()), bg);
+}
+
+void drawGitGoalItemForeground(QPainter *painter, const QStyleOptionViewItem &opt)
+{
+    const QWidget *widget = opt.widget;
+    QStyle *style = widget ? widget->style() : QApplication::style();
+    const QRect iconRect = style->subElementRect(QStyle::SE_ItemViewItemDecoration, &opt, widget);
+    const QRect textRect = style->subElementRect(QStyle::SE_ItemViewItemText, &opt, widget);
+
+    if (opt.features.testFlag(QStyleOptionViewItem::HasDecoration) && !opt.icon.isNull()) {
+        opt.icon.paint(painter, iconRect, opt.decorationAlignment, QIcon::Normal, QIcon::On);
+    }
+
+    const QString elided = opt.fontMetrics.elidedText(opt.text, Qt::ElideRight, textRect.width());
+    painter->save();
+    painter->setFont(opt.font);
+    painter->setPen(opt.palette.color(QPalette::Text));
+    painter->drawText(textRect, opt.displayAlignment, elided);
+    painter->restore();
+}
+
+class GitGoalItemDelegate : public QStyledItemDelegate {
 public:
     using QStyledItemDelegate::QStyledItemDelegate;
+
+    void paint(QPainter *painter, const QStyleOptionViewItem &option,
+               const QModelIndex &index) const override
+    {
+        QStyleOptionViewItem opt(option);
+        initStyleOption(&opt, index);
+        const QBrush bg = gitGoalItemBackgroundBrush(index);
+        const bool customBg = bg.style() != Qt::NoBrush;
+        const bool selected = opt.state.testFlag(QStyle::State_Selected);
+
+        // 全局 QTableWidget::item 样式会盖掉 setBackground()，匹配行要自己铺色。
+        if (customBg && !selected) {
+            painter->fillRect(opt.rect, bg);
+            drawGitGoalItemForeground(painter, opt);
+            return;
+        }
+
+        QStyledItemDelegate::paint(painter, option, index);
+        if (customBg && selected) {
+            paintGitGoalSelectedStripe(painter, opt, bg);
+        }
+    }
+};
+
+class GitGoalTitleDelegate : public GitGoalItemDelegate {
+public:
+    using GitGoalItemDelegate::GitGoalItemDelegate;
     static constexpr int kDepthRole = Qt::UserRole + 1;
     static constexpr int kIndentPx = 18;
 
@@ -145,15 +237,22 @@ public:
     {
         QStyleOptionViewItem opt(option);
         initStyleOption(&opt, index);
-        if (const QWidget *w = option.widget) {
+        const QBrush bg = gitGoalItemBackgroundBrush(index);
+        const bool customBg = bg.style() != Qt::NoBrush;
+        const bool selected = opt.state.testFlag(QStyle::State_Selected);
+
+        if (customBg && !selected) {
+            painter->fillRect(opt.rect, bg);
+        } else if (const QWidget *w = option.widget) {
             w->style()->drawPrimitive(QStyle::PE_PanelItemViewItem, &opt, painter, w);
+        }
+        if (customBg && selected) {
+            paintGitGoalSelectedStripe(painter, opt, bg);
         }
 
         const int pad = qMax(0, index.data(kDepthRole).toInt()) * kIndentPx;
         const QRect textRect = opt.rect.adjusted(pad + 6, 0, -6, 0);
-        const QPalette::ColorRole role = (opt.state & QStyle::State_Selected)
-                                             ? QPalette::HighlightedText
-                                             : QPalette::Text;
+        const QPalette::ColorRole role = selected ? QPalette::HighlightedText : QPalette::Text;
         const QString elided = opt.fontMetrics.elidedText(opt.text, Qt::ElideRight, textRect.width());
         painter->save();
         painter->setFont(opt.font);
@@ -212,13 +311,19 @@ void configureGitGoalsTable(QTableWidget *table)
     header->setSectionResizeMode(GitGoalColTree, QHeaderView::Fixed);
     header->setSectionResizeMode(GitGoalColTitle, QHeaderView::Stretch);
     header->setSectionResizeMode(GitGoalColStatus, QHeaderView::Fixed);
-    header->setSectionResizeMode(GitGoalColStart, QHeaderView::ResizeToContents);
-    header->setSectionResizeMode(GitGoalColPlanEnd, QHeaderView::ResizeToContents);
-    header->setSectionResizeMode(GitGoalColActual, QHeaderView::ResizeToContents);
+    header->setSectionResizeMode(GitGoalColStart, QHeaderView::Interactive);
+    header->setSectionResizeMode(GitGoalColPlanEnd, QHeaderView::Interactive);
+    header->setSectionResizeMode(GitGoalColActual, QHeaderView::Interactive);
     header->setSectionResizeMode(GitGoalColBranch, QHeaderView::Interactive);
     header->setSectionResizeMode(GitGoalColRemark, QHeaderView::Stretch);
     table->setColumnWidth(GitGoalColTree, AppStyle::scaled(28));
     table->setColumnWidth(GitGoalColStatus, AppStyle::scaled(120));
+    if (table->columnWidth(GitGoalColStart) < AppStyle::scaled(90))
+        table->setColumnWidth(GitGoalColStart, AppStyle::scaled(118));
+    if (table->columnWidth(GitGoalColPlanEnd) < AppStyle::scaled(80))
+        table->setColumnWidth(GitGoalColPlanEnd, AppStyle::scaled(92));
+    if (table->columnWidth(GitGoalColActual) < AppStyle::scaled(80))
+        table->setColumnWidth(GitGoalColActual, AppStyle::scaled(92));
     if (table->columnWidth(GitGoalColBranch) < AppStyle::scaled(90)) {
         table->setColumnWidth(GitGoalColBranch, AppStyle::scaled(110));
     }
@@ -1254,6 +1359,7 @@ void MainWindow::createWidgets()
     lblIP = new QLabel("IP地址:");
     cmbIP = new QComboBox();
     cmbIP->setEditable(true);
+    makeComboFitWidth(cmbIP, 12);
     cmbIP->setMinimumWidth(150);
     
     lblPort = new QLabel("端口:");
@@ -1453,6 +1559,7 @@ void MainWindow::createWidgets()
     // Let's initialize here to be safe and consistent
     cmbGitDir = new QComboBox();
     cmbGitDir->setEditable(true);
+    makeComboFitWidth(cmbGitDir, 20);
 #if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
     cmbGitDir->setPlaceholderText("选择Git仓库路径...");
 #else
@@ -1465,7 +1572,7 @@ void MainWindow::createWidgets()
     btnGitRemoveHistory->setToolTip("从记忆列表中移除当前选中的仓库路径（不删除磁盘目录）");
 
     cmbGitRepoMain = new QComboBox();
-    cmbGitRepoMain->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    makeComboFitWidth(cmbGitRepoMain, 16);
     cmbGitRepoMain->setMaxVisibleItems(12);
     cmbGitRepoMain->setToolTip(QStringLiteral("复制到日报时使用该根目标的标题和完成度；同一仓库有多个根目标时需指定一个"));
 
@@ -1495,9 +1602,12 @@ void MainWindow::createWidgets()
     tblGitGoals->verticalHeader()->setVisible(false);
     tblGitGoals->verticalHeader()->setDefaultSectionSize(AppStyle::scaled(28));
     tblGitGoals->setMinimumHeight(280);
+    tblGitGoals->setMinimumWidth(0);
     tblGitGoals->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    tblGitGoals->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     tblGitGoals->setToolTip(QStringLiteral("双击编辑目标；右键打开菜单"));
     tblGitGoals->setContextMenuPolicy(Qt::CustomContextMenu);
+    tblGitGoals->setItemDelegate(new GitGoalItemDelegate(tblGitGoals));
     tblGitGoals->setItemDelegateForColumn(GitGoalColTitle, new GitGoalTitleDelegate(tblGitGoals));
     configureGitGoalsTable(tblGitGoals);
 
@@ -1508,6 +1618,7 @@ void MainWindow::createWidgets()
     AppStyle::setTextTone(lblGitMainAheadHint, AppStyle::Orange);
 
     cmbGitBranches = new QComboBox();
+    makeComboFitWidth(cmbGitBranches, 16);
     cmbGitBranches->setToolTip(
         QStringLiteral("用于 merge / rebase / 删除的目标分支。双击可切换到该分支；远程分支会跟踪签出。"));
     btnGitRefreshBranches = new QPushButton("刷新分支");
@@ -1539,6 +1650,7 @@ void MainWindow::createWidgets()
     cmbGitRemote->addItem("GitHub");
     cmbGitRemote->addItem("origin");
     cmbGitRemote->setEditable(true); // Allow custom remotes
+    makeComboFitWidth(cmbGitRemote, 10);
     
     btnGitCommit = new QPushButton(QStringLiteral("暂存并提交"));
     btnGitCommit->setToolTip(
@@ -1596,7 +1708,7 @@ void MainWindow::createWidgets()
     btnGitStashPop = nullptr; // 已并入 Stash 菜单
     btnGitMoreOps = new QPushButton(QStringLiteral("更多操作 ▾"));
     btnGitMoreOps->setToolTip(
-        QStringLiteral("仅暂存、merge-pull、merge/rebase、远程链接与协议"));
+        QStringLiteral("仅暂存、merge-pull、merge/rebase、cherry-pick 继续/放弃、远程链接与协议"));
     {
         auto *moreMenu = new QMenu(btnGitMoreOps);
         auto *actStageOnly = moreMenu->addAction(QStringLiteral("仅暂存（审查）"),
@@ -1617,6 +1729,16 @@ void MainWindow::createWidgets()
         actRebase->setToolTip(
             QStringLiteral("把当前分支的提交变基到目标分支之上（会改写历史）。"
                            "日常把主分支合进功能分支请用「同步主分支修改」。"));
+        auto *actCherryContinue = moreMenu->addAction(
+            QStringLiteral("cherry-pick --continue"),
+            this, &MainWindow::onGitCherryPickContinueClicked);
+        actCherryContinue->setToolTip(
+            QStringLiteral("解决冲突并 git add 之后，继续未完成的 cherry-pick。"));
+        auto *actCherryAbort = moreMenu->addAction(
+            QStringLiteral("cherry-pick --abort"),
+            this, &MainWindow::onGitCherryPickAbortClicked);
+        actCherryAbort->setToolTip(
+            QStringLiteral("放弃进行中的 cherry-pick，回到拣选前的状态。"));
         moreMenu->addSeparator();
         moreMenu->addAction(QStringLiteral("链接远程仓库"), this, &MainWindow::onGitRemoteAddClicked);
         actGitRemoteProtocol = moreMenu->addAction(QStringLiteral("切换 SSH/HTTPS"),
@@ -1663,7 +1785,14 @@ void MainWindow::createWidgets()
     spinGitDiffIntervalMinutes->setToolTip(QStringLiteral("可执行文件更新检查间隔"));
 
     cmbGitHistory = new QComboBox();
+    makeComboFitWidth(cmbGitHistory, 24);
     btnGitRefreshLog = new QPushButton("刷新历史");
+    btnGitCherryPick = new QPushButton(QStringLiteral("拣选到当前分支"));
+    AppStyle::tint(btnGitCherryPick, AppStyle::Blue);
+    btnGitCherryPick->setToolTip(
+        QStringLiteral("把「版本历史」里选中的提交 cherry-pick 到当前检出分支。"
+                       "历史列表来自「目标分支」：先选来源分支并刷新历史，再点此按钮。"
+                       "不会切换分支。冲突时用「更多操作」继续或放弃。"));
     btnGitReset = new QPushButton("硬回退 (Reset)");
     AppStyle::danger(btnGitReset);
     
@@ -1674,6 +1803,7 @@ void MainWindow::createWidgets()
     cmbScpTargetIp = new QComboBox();
     cmbScpTargetIp->setEditable(true);
     cmbScpTargetIp->setInsertPolicy(QComboBox::NoInsert);
+    makeComboFitWidth(cmbScpTargetIp, 14);
     cmbScpTargetIp->setMinimumWidth(140);
     cmbScpTargetIp->setToolTip(QStringLiteral("最近使用的目标设备，选择后自动填入已记忆的密码"));
     if (cmbScpTargetIp->lineEdit()) {
@@ -1948,15 +2078,16 @@ QWidget* MainWindow::createSerialPage()
 QWidget* MainWindow::createGitPage()
 {
     QWidget *page = new QWidget();
+    page->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     QVBoxLayout *pageLayout = new QVBoxLayout(page);
     pageLayout->setContentsMargins(6, 6, 6, 6);
     pageLayout->setSpacing(6);
 
-    // Upper controls scroll on small screens; log stays usable below.
-    QWidget *controlsHost = new QWidget();
-    QVBoxLayout *layout = new QVBoxLayout(controlsHost);
-    layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(8);
+    QWidget *topPane = new QWidget();
+    topPane->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    QVBoxLayout *topLayout = new QVBoxLayout(topPane);
+    topLayout->setContentsMargins(0, 0, 0, 0);
+    topLayout->setSpacing(8);
     
     // 1. Repository Selection
     QGroupBox *grpRepo = new QGroupBox("Git 仓库 (记忆路径)");
@@ -1977,7 +2108,7 @@ QWidget* MainWindow::createGitPage()
     layRepoMeta->addWidget(txtGitRepoAlias, 1);
     layRepoVBox->addLayout(layRepoMeta);
     grpRepo->setLayout(layRepoVBox);
-    layout->addWidget(grpRepo);
+    topLayout->addWidget(grpRepo);
 
     QGroupBox *grpGoals = new QGroupBox("工作目标（按当前仓库目录分开保存）");
     grpGoals->setToolTip(QStringLiteral("双击编辑；右键添加、开始、删除或复制"));
@@ -1986,7 +2117,7 @@ QWidget* MainWindow::createGitPage()
     QVBoxLayout *layGoals = new QVBoxLayout();
     layGoals->addWidget(tblGitGoals, 1);
     grpGoals->setLayout(layGoals);
-    layout->addWidget(grpGoals, 1);
+    topLayout->addWidget(grpGoals, 1);
     
     // 2. Branch & Actions
     QGroupBox *grpOps = new QGroupBox("Git 操作");
@@ -2005,14 +2136,10 @@ QWidget* MainWindow::createGitPage()
     layBranch->addWidget(cmbGitBranches, 1);
     layOps->addLayout(layBranch);
 
-    QHBoxLayout *layBranchBtns = new QHBoxLayout();
-    layBranchBtns->addWidget(btnGitRefreshBranches);
-    layBranchBtns->addWidget(btnGitQuickBranchSwitch);
-    layBranchBtns->addWidget(btnGitApplyMainOntoFeature);
-    layBranchBtns->addWidget(btnGitCreateBranch);
-    layBranchBtns->addWidget(btnGitDeleteBranch);
-    layBranchBtns->addStretch();
-    layOps->addLayout(layBranchBtns);
+    layOps->addLayout(makeEqualButtonGrid(
+        {btnGitRefreshBranches, btnGitQuickBranchSwitch, btnGitApplyMainOntoFeature,
+         btnGitCreateBranch, btnGitDeleteBranch},
+        3));
     
     // Commit Msg
     QHBoxLayout *layCommit = new QHBoxLayout();
@@ -2037,16 +2164,19 @@ QWidget* MainWindow::createGitPage()
     layBtns->addWidget(new QLabel("远程仓库:"), 2, 0);
     layBtns->addWidget(cmbGitRemote, 2, 1);
     layBtns->addWidget(btnGitStash, 2, 2);
+    for (int c = 0; c < 4; ++c)
+        layBtns->setColumnStretch(c, 1);
     layOps->addLayout(layBtns);
 
-    QHBoxLayout *layReminder = new QHBoxLayout();
-    layReminder->addWidget(btnGitAutoDiffReminder);
-    layReminder->addWidget(btnGitExeReminderCheckNow);
-    layReminder->addWidget(btnWinDeploy);
-    layReminder->addWidget(new QLabel(QStringLiteral("检查间隔:")));
-    layReminder->addWidget(spinGitDiffIntervalMinutes);
-    layReminder->addStretch();
-    layOps->addLayout(layReminder);
+    QWidget *intervalHost = new QWidget();
+    QHBoxLayout *layInterval = new QHBoxLayout(intervalHost);
+    layInterval->setContentsMargins(0, 0, 0, 0);
+    layInterval->setSpacing(6);
+    layInterval->addWidget(new QLabel(QStringLiteral("检查间隔:")));
+    layInterval->addWidget(spinGitDiffIntervalMinutes, 1);
+    layOps->addLayout(makeEqualButtonGrid(
+        {btnGitAutoDiffReminder, btnGitExeReminderCheckNow, btnWinDeploy, intervalHost},
+        4));
 
     // History Section
     QFrame *line = new QFrame();
@@ -2059,12 +2189,8 @@ QWidget* MainWindow::createGitPage()
     layHist->addWidget(cmbGitHistory, 1);
     layOps->addLayout(layHist);
 
-    QHBoxLayout *layHistBtns = new QHBoxLayout();
-    layHistBtns->addWidget(btnGitRefreshLog);
-    layHistBtns->addWidget(btnGitSoftReset);
-    layHistBtns->addWidget(btnGitReset);
-    layHistBtns->addStretch();
-    layOps->addLayout(layHistBtns);
+    layOps->addLayout(makeEqualButtonGrid(
+        {btnGitRefreshLog, btnGitCherryPick, btnGitSoftReset, btnGitReset}, 2));
 
     // SCP Transfer Section
     QHBoxLayout *layScp = new QHBoxLayout();
@@ -2074,75 +2200,72 @@ QWidget* MainWindow::createGitPage()
     layScp->addWidget(txtScpPassword, 1);
     layOps->addLayout(layScp);
 
-    QHBoxLayout *layScpBtns = new QHBoxLayout();
-    layScpBtns->addWidget(btnScpTransfer);
-    layScpBtns->addWidget(btnScpRunRemote);
-    layScpBtns->addWidget(btnScpUseBackup);
-    layScpBtns->addWidget(btnRebootTarget);
-    layScpBtns->addWidget(btnScpOpenRunLogs);
-    layScpBtns->addStretch();
-    layOps->addLayout(layScpBtns);
+    layOps->addLayout(makeEqualButtonGrid(
+        {btnScpTransfer, btnScpRunRemote, btnScpUseBackup,
+         btnRebootTarget, btnScpOpenRunLogs},
+        3));
 
-    // Monitoring Section
-    QHBoxLayout *layMon = new QHBoxLayout();
+    // Monitoring: controls and charts on separate rows so the page never needs a horizontal bar.
     btnMonitorUsage = new QPushButton("开启检测占用");
     btnMonitorUsage->setCheckable(true);
-    
-    layMon->addWidget(btnMonitorUsage);
-    layMon->addWidget(new QLabel("进程:"));
     txtMonitorProcess = new QLineEdit("180");
     txtMonitorProcess->setMaximumWidth(90);
     txtMonitorProcess->setPlaceholderText("进程名");
-    layMon->addWidget(txtMonitorProcess);
-    
-    layMon->addWidget(new QLabel("阈值:"));
     spinCpuThreshold = new QSpinBox();
     spinCpuThreshold->setRange(1, 100);
     spinCpuThreshold->setValue(90);
     spinCpuThreshold->setSuffix("%");
-    layMon->addWidget(spinCpuThreshold);
-    
     btnApplyThreshold = new QPushButton("确认");
-    layMon->addWidget(btnApplyThreshold);
-
-    layMon->addWidget(new QLabel("采样:"));
     spinMonitorInterval = new QSpinBox();
     spinMonitorInterval->setRange(5, 300);
     spinMonitorInterval->setValue(60);
     spinMonitorInterval->setSuffix(" 秒");
     spinMonitorInterval->setToolTip("长稳测试建议每 60 秒采集一次，避免 SSH 监测本身造成负载");
-    layMon->addWidget(spinMonitorInterval);
-    
+
+    QHBoxLayout *layMonCtrls = new QHBoxLayout();
+    layMonCtrls->addWidget(btnMonitorUsage);
+    layMonCtrls->addWidget(new QLabel("进程:"));
+    layMonCtrls->addWidget(txtMonitorProcess);
+    layMonCtrls->addWidget(new QLabel("阈值:"));
+    layMonCtrls->addWidget(spinCpuThreshold);
+    layMonCtrls->addWidget(btnApplyThreshold);
+    layMonCtrls->addWidget(new QLabel("采样:"));
+    layMonCtrls->addWidget(spinMonitorInterval);
+    layMonCtrls->addStretch(1);
+    layOps->addLayout(layMonCtrls);
+
     lblCpuUsage = new QLabel("CPU: 0%");
     chartCpu = new MonitorChart();
+    chartCpu->setMinimumSize(120, 72);
     lblMemUsage = new QLabel("MEM: 0%");
     chartMem = new MonitorChart();
+    chartMem->setMinimumSize(120, 72);
     lblFdUsage = new QLabel("FD: 0");
     lblMalitlUsage = new QLabel("Mali: 0");
     gitDiffReminderTimer = new QTimer(this);
     gitDiffReminderTimer->setInterval(5 * 60 * 1000);
-    
-    layMon->addWidget(lblCpuUsage);
-    layMon->addWidget(chartCpu);
-    layMon->addWidget(lblMemUsage);
-    layMon->addWidget(chartMem);
-    layMon->addWidget(lblFdUsage);
-    layMon->addWidget(lblMalitlUsage);
-    layMon->addStretch();
-    layOps->addLayout(layMon);
-    
-    grpOps->setLayout(layOps);
-    layout->addWidget(grpOps);
-    layout->addStretch(0);
 
-    QScrollArea *controlsScroll = new QScrollArea();
-    controlsScroll->setWidgetResizable(true);
-    controlsScroll->setFrameShape(QFrame::NoFrame);
-    controlsScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    controlsScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    controlsScroll->setWidget(controlsHost);
-    controlsScroll->setMinimumHeight(100);
-    controlsScroll->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    QHBoxLayout *layMonCharts = new QHBoxLayout();
+    layMonCharts->addWidget(lblCpuUsage);
+    layMonCharts->addWidget(chartCpu, 1);
+    layMonCharts->addWidget(lblMemUsage);
+    layMonCharts->addWidget(chartMem, 1);
+    layMonCharts->addWidget(lblFdUsage);
+    layMonCharts->addWidget(lblMalitlUsage);
+    layOps->addLayout(layMonCharts);
+
+    grpOps->setLayout(layOps);
+    grpOps->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    grpOps->setMinimumWidth(0);
+
+    QScrollArea *opsScroll = new QScrollArea();
+    opsScroll->setWidgetResizable(true);
+    opsScroll->setFrameShape(QFrame::NoFrame);
+    opsScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    opsScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    opsScroll->setWidget(grpOps);
+    opsScroll->setMinimumHeight(100);
+    opsScroll->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     
     // 3. Log Output + interactive command line (same console surface)
     QGroupBox *grpLog = new QGroupBox("Git 输出");
@@ -2203,11 +2326,13 @@ QWidget* MainWindow::createGitPage()
 
     QSplitter *gitSplitter = new QSplitter(Qt::Vertical);
     gitSplitter->setChildrenCollapsible(false);
-    gitSplitter->addWidget(controlsScroll);
+    gitSplitter->addWidget(topPane);
+    gitSplitter->addWidget(opsScroll);
     gitSplitter->addWidget(grpLog);
     gitSplitter->setStretchFactor(0, 3);
     gitSplitter->setStretchFactor(1, 2);
-    gitSplitter->setSizes({560, 240});
+    gitSplitter->setStretchFactor(2, 2);
+    gitSplitter->setSizes({420, 280, 220});
 
     pageLayout->addWidget(gitSplitter, 1);
     return page;
@@ -3348,6 +3473,8 @@ void MainWindow::createLayouts()
     mainLayout->setSpacing(0);
     
     stackedWidget = new QStackedWidget();
+    stackedWidget->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    stackedWidget->setMinimumWidth(0);
     modbusPageWidget = createModbusPage();
     serialPageWidget = createSerialPage();
     gitPageWidget = createGitPage();
@@ -3372,11 +3499,20 @@ void MainWindow::createLayouts()
 
     QWidget *contentHost = new QWidget();
     contentHost->setObjectName(QStringLiteral("contentHost"));
+    contentHost->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    contentHost->setMinimumWidth(0);
     contentHost->setStyleSheet(QStringLiteral("#contentHost { background: #f5f5f7; }"));
     QVBoxLayout *contentLayout = new QVBoxLayout(contentHost);
     contentLayout->setContentsMargins(16, 14, 16, 14);
     contentLayout->setSpacing(0);
     contentLayout->addWidget(stackedWidget);
+
+    for (int i = 0; i < stackedWidget->count(); ++i) {
+        if (QWidget *page = stackedWidget->widget(i)) {
+            page->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+            page->setMinimumWidth(0);
+        }
+    }
     
     mainLayout->addWidget(navWidget);
     mainLayout->addWidget(contentHost, 1);
@@ -3544,6 +3680,7 @@ void MainWindow::createConnections()
         }
         saveGitDiffReminderSettings();
     });
+    connect(btnGitCherryPick, &QPushButton::clicked, this, &MainWindow::onGitCherryPickClicked);
     connect(btnGitReset, &QPushButton::clicked, this, &MainWindow::onGitResetClicked);
     connect(btnGitSoftReset, &QPushButton::clicked, this, &MainWindow::onGitSoftResetClicked);
     connect(btnScpTransfer, &QPushButton::clicked, this, &MainWindow::onScpTransferClicked);
@@ -6196,17 +6333,58 @@ bool MainWindow::runGitLoggedInDir(const QString &workDir, const QStringList &ar
     return ok;
 }
 
-bool MainWindow::gitRebaseInProgress(const QString &workDir) const
+bool MainWindow::gitRevExists(const QString &workDir, const QString &rev) const
 {
-    if (workDir.trimmed().isEmpty()) {
+    if (workDir.trimmed().isEmpty() || rev.trimmed().isEmpty()) {
         return false;
     }
     QString out;
     return GitWorktreeRunner::runInRepo(
         workDir,
         QStringList() << QStringLiteral("rev-parse") << QStringLiteral("--verify")
-                      << QStringLiteral("REBASE_HEAD"),
+                      << QStringLiteral("--quiet") << rev,
         &out, nullptr, 5000);
+}
+
+bool MainWindow::gitRebaseInProgress(const QString &workDir) const
+{
+    return gitRevExists(workDir, QStringLiteral("REBASE_HEAD"));
+}
+
+bool MainWindow::gitSequencerInProgress(const QString &workDir, QString *kindOut) const
+{
+    if (gitRevExists(workDir, QStringLiteral("CHERRY_PICK_HEAD"))) {
+        if (kindOut) {
+            *kindOut = QStringLiteral("cherry-pick");
+        }
+        return true;
+    }
+    if (gitRevExists(workDir, QStringLiteral("REBASE_HEAD"))) {
+        if (kindOut) {
+            *kindOut = QStringLiteral("rebase");
+        }
+        return true;
+    }
+    if (gitRevExists(workDir, QStringLiteral("MERGE_HEAD"))) {
+        if (kindOut) {
+            *kindOut = QStringLiteral("merge");
+        }
+        return true;
+    }
+    return false;
+}
+
+bool MainWindow::gitCommitIsAncestorOfHead(const QString &workDir, const QString &commit) const
+{
+    if (workDir.trimmed().isEmpty() || commit.trimmed().isEmpty()) {
+        return false;
+    }
+    QString out;
+    return GitWorktreeRunner::runInRepo(
+        workDir,
+        QStringList() << QStringLiteral("merge-base") << QStringLiteral("--is-ancestor")
+                      << commit << QStringLiteral("HEAD"),
+        &out, nullptr, 8000);
 }
 
 int MainWindow::gitMainUniqueCommitCount(const QString &repoDir, const QString &featureBranch) const
@@ -10578,6 +10756,155 @@ QString MainWindow::gitHistoryEntryText(int index) const {
     return raw.isEmpty() ? cmbGitHistory->itemText(index) : raw;
 }
 
+void MainWindow::onGitCherryPickClicked()
+{
+    const QString workDir = cmbGitDir->currentText().trimmed();
+    if (workDir.isEmpty()) {
+        txtGitLog->append(QStringLiteral("<font color='red'>错误: 请先选择 Git 仓库目录。</font>"));
+        return;
+    }
+
+    const QString selected = gitHistoryEntryText(cmbGitHistory->currentIndex());
+    if (selected.isEmpty()) {
+        txtGitLog->append(QStringLiteral("<font color='red'>错误: 请先刷新并选择一条版本历史。</font>"));
+        return;
+    }
+
+    const QString hash = selected.split(QStringLiteral(" - ")).first().trimmed();
+    if (hash.isEmpty()) {
+        txtGitLog->append(QStringLiteral("<font color='red'>错误: 无法从历史记录解析提交哈希。</font>"));
+        return;
+    }
+
+    QString sequencerKind;
+    if (gitSequencerInProgress(workDir, &sequencerKind)) {
+        QMessageBox::warning(
+            this, QStringLiteral("拣选提交"),
+            QStringLiteral("该工作区已有 %1 进行中。请先在「更多操作」里继续或放弃，"
+                           "或到控制台执行对应的 --continue / --abort。")
+                .arg(sequencerKind));
+        return;
+    }
+
+    if (gitHasUncommittedChanges(workDir)) {
+        QMessageBox::warning(
+            this, QStringLiteral("拣选提交"),
+            QStringLiteral("当前仓库有未提交改动，无法 cherry-pick。请先提交、储藏或丢弃后再试。"));
+        return;
+    }
+
+    if (gitCommitIsAncestorOfHead(workDir, hash)) {
+        QMessageBox::information(
+            this, QStringLiteral("拣选提交"),
+            QStringLiteral("提交 %1 已在当前分支历史上，不必再拣选。").arg(hash));
+        return;
+    }
+
+    QString subject;
+    const int colonIdx = selected.indexOf(QStringLiteral(" : "));
+    if (colonIdx != -1) {
+        subject = selected.mid(colonIdx + 3).trimmed();
+        const int authorStart = subject.lastIndexOf(QStringLiteral(" ("));
+        if (authorStart != -1) {
+            subject = subject.left(authorStart).trimmed();
+        }
+    }
+
+    QString currentBranch = gitCheckedOutBranch(workDir);
+    if (currentBranch.isEmpty()) {
+        currentBranch = QStringLiteral("HEAD");
+    }
+
+    const QString confirmMsg = subject.isEmpty()
+        ? QStringLiteral("确定要把提交 %1 拣选到当前分支 [%2] 吗？\n\n"
+                         "版本历史来自「目标分支」，拣选会应用到当前检出分支，不会切换分支。")
+              .arg(hash, currentBranch)
+        : QStringLiteral("确定要把提交 %1（%2）拣选到当前分支 [%3] 吗？\n\n"
+                         "版本历史来自「目标分支」，拣选会应用到当前检出分支，不会切换分支。")
+              .arg(hash, subject, currentBranch);
+
+    if (QMessageBox::question(this, QStringLiteral("确认拣选"), confirmMsg,
+                              QMessageBox::Yes | QMessageBox::No)
+        != QMessageBox::Yes) {
+        return;
+    }
+
+    if (runGitCommand(QStringList() << QStringLiteral("cherry-pick") << hash)) {
+        txtGitLog->append(QStringLiteral("<font color='green'>[Cherry-pick] 已将 %1 拣选到 %2。</font>")
+                              .arg(hash, currentBranch));
+        onGitRefreshLogClicked();
+        refreshGitBranchesLocal();
+        return;
+    }
+
+    QMessageBox::warning(
+        this, QStringLiteral("拣选提交失败"),
+        QStringLiteral("cherry-pick 出现冲突或失败。请在工作区解决冲突并 git add 后，"
+                       "用「更多操作 → cherry-pick --continue」继续；\n"
+                       "或用「更多操作 → cherry-pick --abort」放弃。\n\n"
+                       "控制台也可输入：cherry-pick --continue / cherry-pick --abort"));
+    refreshGitBranchesLocal();
+    refreshGitPendingStatusBar();
+}
+
+void MainWindow::onGitCherryPickContinueClicked()
+{
+    const QString workDir = cmbGitDir->currentText().trimmed();
+    if (workDir.isEmpty()) {
+        txtGitLog->append(QStringLiteral("<font color='red'>错误: 请先选择 Git 仓库目录。</font>"));
+        return;
+    }
+    if (!gitRevExists(workDir, QStringLiteral("CHERRY_PICK_HEAD"))) {
+        QMessageBox::warning(this, QStringLiteral("继续拣选"),
+                             QStringLiteral("当前没有进行中的 cherry-pick。"));
+        return;
+    }
+
+    const bool ok = runGitCommand(
+        QStringList() << QStringLiteral("-c") << QStringLiteral("core.editor=true")
+                      << QStringLiteral("cherry-pick") << QStringLiteral("--continue"));
+    if (ok) {
+        txtGitLog->append(QStringLiteral("<font color='green'>[Cherry-pick] 已继续并完成拣选。</font>"));
+        onGitRefreshLogClicked();
+        refreshGitBranchesLocal();
+        refreshGitPendingStatusBar();
+        return;
+    }
+    QMessageBox::warning(
+        this, QStringLiteral("继续拣选失败"),
+        QStringLiteral("仍有冲突或未能完成。请确认冲突已解决并 git add 后再试，"
+                       "或用「cherry-pick --abort」放弃。"));
+    refreshGitPendingStatusBar();
+}
+
+void MainWindow::onGitCherryPickAbortClicked()
+{
+    const QString workDir = cmbGitDir->currentText().trimmed();
+    if (workDir.isEmpty()) {
+        txtGitLog->append(QStringLiteral("<font color='red'>错误: 请先选择 Git 仓库目录。</font>"));
+        return;
+    }
+    if (!gitRevExists(workDir, QStringLiteral("CHERRY_PICK_HEAD"))) {
+        QMessageBox::warning(this, QStringLiteral("放弃拣选"),
+                             QStringLiteral("当前没有进行中的 cherry-pick。"));
+        return;
+    }
+
+    if (QMessageBox::question(this, QStringLiteral("确认放弃拣选"),
+                              QStringLiteral("确定要放弃进行中的 cherry-pick，恢复到拣选前的状态吗？"),
+                              QMessageBox::Yes | QMessageBox::No)
+        != QMessageBox::Yes) {
+        return;
+    }
+
+    if (runGitCommand(QStringList() << QStringLiteral("cherry-pick") << QStringLiteral("--abort"))) {
+        txtGitLog->append(QStringLiteral("<font color='green'>[Cherry-pick] 已放弃拣选。</font>"));
+        onGitRefreshLogClicked();
+        refreshGitBranchesLocal();
+    }
+    refreshGitPendingStatusBar();
+}
+
 void MainWindow::onGitResetClicked() {
     // 显示文本带 ◆ 标记，取原始文本解析哈希。
     QString selected = gitHistoryEntryText(cmbGitHistory->currentIndex());
@@ -14055,20 +14382,33 @@ void MainWindow::applyGitGoalRowBranchHighlight(int row, GitGoalBranchHighlight 
         tipSuffix = QStringLiteral("（与 Git 操作中的当前、目标分支均一致）");
         break;
     default:
-        return;
+        break;
     }
 
-    const QBrush brush(bg);
+    const bool hasBg = bg.isValid();
+    const QBrush brush = hasBg ? QBrush(bg) : QBrush();
     for (int col = 0; col < tblGitGoals->columnCount(); ++col) {
         if (QTableWidgetItem *item = tblGitGoals->item(row, col)) {
             item->setBackground(brush);
+        }
+        if (QWidget *cell = tblGitGoals->cellWidget(row, col)) {
+            if (hasBg) {
+                cell->setAutoFillBackground(true);
+                QPalette pal = cell->palette();
+                pal.setColor(QPalette::Window, bg);
+                pal.setColor(QPalette::Base, bg);
+                cell->setPalette(pal);
+            } else {
+                cell->setAutoFillBackground(false);
+                cell->setPalette(tblGitGoals->palette());
+            }
         }
     }
 
     if (QTableWidgetItem *branchItem = tblGitGoals->item(row, GitGoalColBranch)) {
         const QString branchText = branchItem->text();
         if (branchText != QStringLiteral("—")) {
-            branchItem->setToolTip(branchText + tipSuffix);
+            branchItem->setToolTip(hasBg ? branchText + tipSuffix : QString());
         }
     }
 }
@@ -14079,17 +14419,9 @@ void MainWindow::updateGitGoalBranchHighlights() {
     }
 
     for (int row = 0; row < tblGitGoals->rowCount(); ++row) {
-        for (int col = 0; col < tblGitGoals->columnCount(); ++col) {
-            if (QTableWidgetItem *item = tblGitGoals->item(row, col)) {
-                item->setBackground(QBrush());
-                if (col == GitGoalColBranch && item->text() != QStringLiteral("—")) {
-                    item->setToolTip(QString());
-                }
-            }
-        }
-
         QTableWidgetItem *branchItem = tblGitGoals->item(row, GitGoalColBranch);
         if (!branchItem) {
+            applyGitGoalRowBranchHighlight(row, GitGoalBranchHighlight::None);
             continue;
         }
 
