@@ -105,3 +105,6 @@ docs/*.zip
 
 # Added by Assistant staging review
 *.md
+
+# Added by Assistant staging review
+*.xlsx

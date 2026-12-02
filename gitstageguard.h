@@ -42,18 +42,33 @@ public:
     /** True if path has no extension and is not on the keep-list (Makefile/LICENSE/…). */
     static bool isExtensionLessDangerous(const QString &path, QString *reason = nullptr);
 
+    /**
+     * Local preview/sandbox trees that should not be committed (currently .workbuddy/).
+     * Unchecked paths under these dirs write a directory ignore rule, not *.cpp.
+     */
+    static bool isLocalSandboxPath(const QString &path);
+
+    /**
+     * Whether an unchecked staging-review entry should produce a .gitignore rule.
+     * Tracked project source/assets are skipped (this commit only); untracked leftovers,
+     * sandbox dirs, extension-less binaries, and deploy/log dirs are included.
+     */
+    static bool shouldSuggestIgnore(const GitStageEntry &entry);
+
     static GitStageRisk classify(const QString &repoDir, const QString &path, bool untracked,
                                  qint64 sizeBytes, QString *reason = nullptr);
 
     /**
-     * Suggest .gitignore patterns (e.g. *.csv) for the given paths.
-     * When skipSourceLike is true, common source/project extensions and image/media/font
-     * assets are omitted (a global *.png would break .qrc-referenced resources).
-     * Extension-less paths use exact relative path + basename (no dir/* + !dir/*.*).
+     * Suggest .gitignore patterns for the given paths.
+     * When skipSourceLike is true, source/project and image/media/font extensions
+     * never become a global *.ext (that would hide real project files); they use the
+     * exact relative path instead. Sandbox/backup/log dirs collapse to a directory rule.
+     * Extension-less paths use exact relative path + basename
+     * (avoid dir-star plus negation, which re-includes other globs).
      */
     static QStringList suggestIgnorePatterns(const QStringList &paths, bool skipSourceLike = true);
 
-    /** True for extensions that should not be auto-ignored (e.g. cpp, h, pro). */
+    /** True for extensions that should not be auto-ignored as a glob (e.g. cpp, h, pro). */
     static bool isSourceLikeExtension(const QString &extensionLower);
 
     /** Append missing patterns to repoDir/.gitignore. Returns true if file changed. */

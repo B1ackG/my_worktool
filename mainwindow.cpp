@@ -866,6 +866,8 @@ QString gitIgnoreDefaultTemplate(const QString &type)
             "*.o\n*.obj\nMakefile*\nmoc_*\nui_*\nqrc_*\n.qmake.stash\nbuild/\nbuild_*/\n\n"
             ".qtc_clangd/\n"
             "build_log.txt\n\n"
+            "# Local preview / agent sandbox\n"
+            ".workbuddy/\n\n"
             "# Logs and local data dumps\n"
             "*.log\n*.LOG\nmonitor_logs/\n*.csv\n\n"
             "# Project specific\n"
@@ -1601,7 +1603,7 @@ void MainWindow::createWidgets()
     tblGitGoals->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     tblGitGoals->verticalHeader()->setVisible(false);
     tblGitGoals->verticalHeader()->setDefaultSectionSize(AppStyle::scaled(28));
-    tblGitGoals->setMinimumHeight(280);
+    tblGitGoals->setMinimumHeight(AppStyle::scaled(70));
     tblGitGoals->setMinimumWidth(0);
     tblGitGoals->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     tblGitGoals->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
@@ -1694,6 +1696,7 @@ void MainWindow::createWidgets()
     barGitNetworkBusy->setVisible(false);
     btnGitCancelNetwork = new QPushButton(QStringLiteral("取消通讯"));
     btnGitCancelNetwork->setEnabled(false);
+    btnGitCancelNetwork->setVisible(false); // 只有通讯进行中才显示
     btnGitCancelNetwork->setToolTip(QStringLiteral("中断当前进行中的 git 远程通讯（fetch/pull/push）"));
     btnGitStash = new QPushButton(QStringLiteral("Stash 操作 ▾"));
     btnGitStash->setToolTip(QStringLiteral("储藏 / 恢复 / 列出所有储藏"));
@@ -2083,198 +2086,260 @@ QWidget* MainWindow::createGitPage()
     pageLayout->setContentsMargins(6, 6, 6, 6);
     pageLayout->setSpacing(6);
 
-    QWidget *topPane = new QWidget();
-    topPane->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-    QVBoxLayout *topLayout = new QVBoxLayout(topPane);
-    topLayout->setContentsMargins(0, 0, 0, 0);
-    topLayout->setSpacing(8);
-    
-    // 1. Repository Selection
-    QGroupBox *grpRepo = new QGroupBox("Git 仓库 (记忆路径)");
-    QVBoxLayout *layRepoVBox = new QVBoxLayout();
-    QHBoxLayout *layRepo = new QHBoxLayout();
-    layRepo->addWidget(new QLabel("路径:"));
-    
-    layRepo->addWidget(cmbGitDir, 1);
-    layRepo->addWidget(btnGitSelectDir);
-    layRepo->addWidget(btnGitRemoveHistory);
-    layRepoVBox->addLayout(layRepo);
-    layRepoVBox->addWidget(chkGitAutoFetch);
-    layRepoVBox->addWidget(chkGitAutoPushAfterCommit);
-    QHBoxLayout *layRepoMeta = new QHBoxLayout();
-    layRepoMeta->addWidget(new QLabel(QStringLiteral("日报主项目:")));
-    layRepoMeta->addWidget(cmbGitRepoMain, 1);
-    layRepoMeta->addWidget(new QLabel(QStringLiteral("中文名:")));
-    layRepoMeta->addWidget(txtGitRepoAlias, 1);
-    layRepoVBox->addLayout(layRepoMeta);
-    grpRepo->setLayout(layRepoVBox);
-    topLayout->addWidget(grpRepo);
+    // 1. 仓库：路径 + 偏好压成两行，把纵向空间让给目标表和操作区
+    QGroupBox *grpRepo = new QGroupBox(QStringLiteral("Git 仓库（记忆路径）"));
+    QVBoxLayout *layRepo = new QVBoxLayout();
+    layRepo->setContentsMargins(0, 0, 0, 0); // QSS 已给 QGroupBox 内边距
+    layRepo->setSpacing(6);
 
-    QGroupBox *grpGoals = new QGroupBox("工作目标（按当前仓库目录分开保存）");
+    QHBoxLayout *layRepoPath = new QHBoxLayout();
+    layRepoPath->setSpacing(6);
+    layRepoPath->addWidget(new QLabel(QStringLiteral("路径:")));
+    layRepoPath->addWidget(cmbGitDir, 1);
+    layRepoPath->addWidget(btnGitSelectDir);
+    layRepoPath->addWidget(btnGitRemoveHistory);
+    layRepo->addLayout(layRepoPath);
+
+    QHBoxLayout *layRepoPrefs = new QHBoxLayout();
+    layRepoPrefs->setSpacing(6);
+    layRepoPrefs->addWidget(chkGitAutoFetch);
+    layRepoPrefs->addWidget(chkGitAutoPushAfterCommit);
+    layRepoPrefs->addSpacing(12);
+    layRepoPrefs->addWidget(new QLabel(QStringLiteral("日报主项目:")));
+    layRepoPrefs->addWidget(cmbGitRepoMain, 1);
+    layRepoPrefs->addWidget(new QLabel(QStringLiteral("中文名:")));
+    layRepoPrefs->addWidget(txtGitRepoAlias, 1);
+    layRepo->addLayout(layRepoPrefs);
+
+    grpRepo->setLayout(layRepo);
+    grpRepo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+
+    // 2. 工作目标
+    QGroupBox *grpGoals = new QGroupBox(QStringLiteral("工作目标（按当前仓库目录分开保存）"));
     grpGoals->setToolTip(QStringLiteral("双击编辑；右键添加、开始、删除或复制"));
     grpGoals->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-    grpGoals->setMinimumHeight(340);
     QVBoxLayout *layGoals = new QVBoxLayout();
+    layGoals->setContentsMargins(0, 0, 0, 0);
     layGoals->addWidget(tblGitGoals, 1);
     grpGoals->setLayout(layGoals);
-    topLayout->addWidget(grpGoals, 1);
-    
-    // 2. Branch & Actions
-    QGroupBox *grpOps = new QGroupBox("Git 操作");
+
+    // 3. Git 操作：按用途分段的标签页，当前分支常驻在标签栏右侧，
+    //    避免所有按钮纵向叠成一长条后被压扁。
+    QGroupBox *grpOps = new QGroupBox(QStringLiteral("Git 操作"));
     QVBoxLayout *layOps = new QVBoxLayout();
-    
-    // Branch Selection
-    QHBoxLayout *layCurrentBranch = new QHBoxLayout();
-    layCurrentBranch->addWidget(new QLabel(QStringLiteral("当前分支:")));
-    layCurrentBranch->addWidget(lblGitCurrentBranch, 1);
-    layCurrentBranch->addWidget(lblGitMainAheadHint);
-    layCurrentBranch->addStretch();
-    layOps->addLayout(layCurrentBranch);
+    layOps->setContentsMargins(0, 0, 0, 0);
+    layOps->setSpacing(6);
 
-    QHBoxLayout *layBranch = new QHBoxLayout();
-    layBranch->addWidget(new QLabel(QStringLiteral("目标分支:")));
-    layBranch->addWidget(cmbGitBranches, 1);
-    layOps->addLayout(layBranch);
+    QTabWidget *tabOps = new QTabWidget();
+    tabOps->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
 
-    layOps->addLayout(makeEqualButtonGrid(
-        {btnGitRefreshBranches, btnGitQuickBranchSwitch, btnGitApplyMainOntoFeature,
-         btnGitCreateBranch, btnGitDeleteBranch},
-        3));
-    
-    // Commit Msg
-    QHBoxLayout *layCommit = new QHBoxLayout();
-    layCommit->addWidget(new QLabel("提交信息:"));
-    layCommit->addWidget(txtGitCommitMsg, 1);
-    layCommit->addWidget(btnGitAiCommitMsg);
-    layOps->addLayout(layCommit);
-    
-    // Common actions — keep columns modest so narrow widths do not crush labels
-    QGridLayout *layBtns = new QGridLayout();
-    layBtns->setHorizontalSpacing(6);
-    layBtns->setVerticalSpacing(6);
-    layBtns->addWidget(btnGitCommit, 0, 0);
-    layBtns->addWidget(btnGitStatus, 0, 1);
-    layBtns->addWidget(btnGitDiff, 0, 2);
-    layBtns->addWidget(btnGitMoreOps, 0, 3);
+    QWidget *opsCorner = new QWidget();
+    QHBoxLayout *layOpsCorner = new QHBoxLayout(opsCorner);
+    layOpsCorner->setContentsMargins(0, 0, 0, 0);
+    layOpsCorner->setSpacing(8);
+    layOpsCorner->addWidget(new QLabel(QStringLiteral("当前分支:")));
+    layOpsCorner->addWidget(lblGitCurrentBranch);
+    layOpsCorner->addWidget(lblGitMainAheadHint);
+    layOpsCorner->addWidget(btnGitRefreshBranches);
+    tabOps->setCornerWidget(opsCorner, Qt::TopRightCorner);
 
-    layBtns->addWidget(btnGitFetch, 1, 0);
-    layBtns->addWidget(btnGitPush, 1, 1);
-    layBtns->addWidget(btnGitSmartSync, 1, 2);
+    // 每个标签页放进滚动区：窗口很矮时标签内容自己滚动，
+    // 不会把整页撑高把「Git 输出」挤出可视区。
+    auto wrapOpsPage = [](QWidget *content) {
+        QScrollArea *scroll = new QScrollArea();
+        scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        scroll->setWidget(content);
+        return scroll;
+    };
 
-    layBtns->addWidget(new QLabel("远程仓库:"), 2, 0);
-    layBtns->addWidget(cmbGitRemote, 2, 1);
-    layBtns->addWidget(btnGitStash, 2, 2);
-    for (int c = 0; c < 4; ++c)
-        layBtns->setColumnStretch(c, 1);
-    layOps->addLayout(layBtns);
+    // 3.1 提交与同步
+    QWidget *pageCommit = new QWidget();
+    QVBoxLayout *layCommitTab = new QVBoxLayout(pageCommit);
+    layCommitTab->setContentsMargins(2, 8, 2, 0);
+    layCommitTab->setSpacing(6);
+
+    QHBoxLayout *layCommitMsg = new QHBoxLayout();
+    layCommitMsg->setSpacing(6);
+    layCommitMsg->addWidget(new QLabel(QStringLiteral("提交信息:")));
+    layCommitMsg->addWidget(txtGitCommitMsg, 1);
+    layCommitMsg->addWidget(btnGitAiCommitMsg);
+    layCommitTab->addLayout(layCommitMsg);
+
+    QHBoxLayout *layCommitBtns = new QHBoxLayout();
+    layCommitBtns->setSpacing(6);
+    layCommitBtns->addWidget(btnGitCommit, 2);
+    layCommitBtns->addWidget(btnGitPush, 1);
+    layCommitBtns->addWidget(btnGitSmartSync, 1);
+    layCommitTab->addLayout(layCommitBtns);
+
+    QHBoxLayout *layCommitTools = new QHBoxLayout();
+    layCommitTools->setSpacing(6);
+    layCommitTools->addWidget(btnGitStatus);
+    layCommitTools->addWidget(btnGitDiff);
+    layCommitTools->addWidget(btnGitMoreOps);
+    layCommitTools->addStretch(1);
+    layCommitTools->addWidget(new QLabel(QStringLiteral("远程仓库:")));
+    layCommitTools->addWidget(cmbGitRemote);
+    layCommitTools->addWidget(btnGitFetch);
+    layCommitTools->addWidget(btnGitStash);
+    layCommitTab->addLayout(layCommitTools);
+    layCommitTab->addStretch(1);
+    tabOps->addTab(wrapOpsPage(pageCommit), QStringLiteral("提交"));
+
+    // 3.2 分支
+    QWidget *pageBranch = new QWidget();
+    QVBoxLayout *layBranchTab = new QVBoxLayout(pageBranch);
+    layBranchTab->setContentsMargins(2, 8, 2, 0);
+    layBranchTab->setSpacing(6);
+
+    QHBoxLayout *layTargetBranch = new QHBoxLayout();
+    layTargetBranch->setSpacing(6);
+    layTargetBranch->addWidget(new QLabel(QStringLiteral("目标分支:")));
+    layTargetBranch->addWidget(cmbGitBranches, 1);
+    layTargetBranch->addWidget(btnGitQuickBranchSwitch);
+    layBranchTab->addLayout(layTargetBranch);
+
+    layBranchTab->addLayout(makeEqualButtonGrid(
+        {btnGitApplyMainOntoFeature, btnGitCreateBranch, btnGitDeleteBranch}, 3));
+    layBranchTab->addStretch(1);
+    tabOps->addTab(wrapOpsPage(pageBranch), QStringLiteral("分支"));
+
+    // 3.3 历史与回退
+    QWidget *pageHistory = new QWidget();
+    QVBoxLayout *layHistoryTab = new QVBoxLayout(pageHistory);
+    layHistoryTab->setContentsMargins(2, 8, 2, 0);
+    layHistoryTab->setSpacing(6);
+
+    QHBoxLayout *layHist = new QHBoxLayout();
+    layHist->setSpacing(6);
+    layHist->addWidget(new QLabel(QStringLiteral("版本历史:")));
+    layHist->addWidget(cmbGitHistory, 1);
+    layHistoryTab->addLayout(layHist);
+
+    layHistoryTab->addLayout(makeEqualButtonGrid(
+        {btnGitRefreshLog, btnGitCherryPick, btnGitSoftReset, btnGitReset}, 4));
+    layHistoryTab->addStretch(1);
+    tabOps->addTab(wrapOpsPage(pageHistory), QStringLiteral("历史"));
+
+    // 3.4 SCP 传输
+    QWidget *pageTransfer = new QWidget();
+    QVBoxLayout *layTransferTab = new QVBoxLayout(pageTransfer);
+    layTransferTab->setContentsMargins(2, 8, 2, 0);
+    layTransferTab->setSpacing(6);
+
+    QHBoxLayout *layScp = new QHBoxLayout();
+    layScp->setSpacing(6);
+    layScp->addWidget(new QLabel(QStringLiteral("目标设备:")));
+    layScp->addWidget(cmbScpTargetIp, 1);
+    layScp->addWidget(new QLabel(QStringLiteral("密码:")));
+    layScp->addWidget(txtScpPassword, 1);
+    layTransferTab->addLayout(layScp);
+
+    QHBoxLayout *layScpBtns = new QHBoxLayout();
+    layScpBtns->setSpacing(6);
+    layScpBtns->addWidget(btnScpTransfer, 2);
+    layScpBtns->addWidget(btnScpRunRemote, 1);
+    layScpBtns->addWidget(btnScpUseBackup, 1);
+    layScpBtns->addWidget(btnRebootTarget, 1);
+    layScpBtns->addWidget(btnScpOpenRunLogs, 1);
+    layTransferTab->addLayout(layScpBtns);
+    layTransferTab->addStretch(1);
+    tabOps->addTab(wrapOpsPage(pageTransfer), QStringLiteral("传输"));
+
+    // 3.5 远程监控与部署提醒
+    QWidget *pageMonitor = new QWidget();
+    QVBoxLayout *layMonitorTab = new QVBoxLayout(pageMonitor);
+    layMonitorTab->setContentsMargins(2, 8, 2, 0);
+    layMonitorTab->setSpacing(6);
+
+    btnMonitorUsage = new QPushButton(QStringLiteral("开启检测占用"));
+    btnMonitorUsage->setCheckable(true);
+    txtMonitorProcess = new QLineEdit(QStringLiteral("180"));
+    txtMonitorProcess->setMaximumWidth(90);
+    txtMonitorProcess->setPlaceholderText(QStringLiteral("进程名"));
+    spinCpuThreshold = new QSpinBox();
+    spinCpuThreshold->setRange(1, 100);
+    spinCpuThreshold->setValue(90);
+    spinCpuThreshold->setSuffix("%");
+    btnApplyThreshold = new QPushButton(QStringLiteral("确认"));
+    spinMonitorInterval = new QSpinBox();
+    spinMonitorInterval->setRange(5, 300);
+    spinMonitorInterval->setValue(60);
+    spinMonitorInterval->setSuffix(" 秒");
+    spinMonitorInterval->setToolTip(QStringLiteral("长稳测试建议每 60 秒采集一次，避免 SSH 监测本身造成负载"));
+
+    QHBoxLayout *layMonCtrls = new QHBoxLayout();
+    layMonCtrls->setSpacing(6);
+    layMonCtrls->addWidget(btnMonitorUsage);
+    layMonCtrls->addWidget(new QLabel(QStringLiteral("进程:")));
+    layMonCtrls->addWidget(txtMonitorProcess);
+    layMonCtrls->addWidget(new QLabel(QStringLiteral("阈值:")));
+    layMonCtrls->addWidget(spinCpuThreshold);
+    layMonCtrls->addWidget(btnApplyThreshold);
+    layMonCtrls->addWidget(new QLabel(QStringLiteral("采样:")));
+    layMonCtrls->addWidget(spinMonitorInterval);
+    layMonCtrls->addStretch(1);
+    layMonitorTab->addLayout(layMonCtrls);
 
     QWidget *intervalHost = new QWidget();
     QHBoxLayout *layInterval = new QHBoxLayout(intervalHost);
     layInterval->setContentsMargins(0, 0, 0, 0);
     layInterval->setSpacing(6);
     layInterval->addWidget(new QLabel(QStringLiteral("检查间隔:")));
-    layInterval->addWidget(spinGitDiffIntervalMinutes, 1);
-    layOps->addLayout(makeEqualButtonGrid(
-        {btnGitAutoDiffReminder, btnGitExeReminderCheckNow, btnWinDeploy, intervalHost},
-        4));
+    layInterval->addWidget(spinGitDiffIntervalMinutes);
 
-    // History Section
-    QFrame *line = new QFrame();
-    line->setFrameShape(QFrame::HLine);
-    line->setFrameShadow(QFrame::Sunken);
-    layOps->addWidget(line);
-    
-    QHBoxLayout *layHist = new QHBoxLayout();
-    layHist->addWidget(new QLabel("版本历史:"));
-    layHist->addWidget(cmbGitHistory, 1);
-    layOps->addLayout(layHist);
+    QHBoxLayout *layReminder = new QHBoxLayout();
+    layReminder->setSpacing(6);
+    layReminder->addWidget(btnGitAutoDiffReminder);
+    layReminder->addWidget(intervalHost);
+    layReminder->addWidget(btnGitExeReminderCheckNow);
+    layReminder->addWidget(btnWinDeploy);
+    layReminder->addStretch(1);
+    layMonitorTab->addLayout(layReminder);
 
-    layOps->addLayout(makeEqualButtonGrid(
-        {btnGitRefreshLog, btnGitCherryPick, btnGitSoftReset, btnGitReset}, 2));
-
-    // SCP Transfer Section
-    QHBoxLayout *layScp = new QHBoxLayout();
-    layScp->addWidget(new QLabel("目标:"));
-    layScp->addWidget(cmbScpTargetIp, 1);
-    layScp->addWidget(new QLabel("密码:"));
-    layScp->addWidget(txtScpPassword, 1);
-    layOps->addLayout(layScp);
-
-    layOps->addLayout(makeEqualButtonGrid(
-        {btnScpTransfer, btnScpRunRemote, btnScpUseBackup,
-         btnRebootTarget, btnScpOpenRunLogs},
-        3));
-
-    // Monitoring: controls and charts on separate rows so the page never needs a horizontal bar.
-    btnMonitorUsage = new QPushButton("开启检测占用");
-    btnMonitorUsage->setCheckable(true);
-    txtMonitorProcess = new QLineEdit("180");
-    txtMonitorProcess->setMaximumWidth(90);
-    txtMonitorProcess->setPlaceholderText("进程名");
-    spinCpuThreshold = new QSpinBox();
-    spinCpuThreshold->setRange(1, 100);
-    spinCpuThreshold->setValue(90);
-    spinCpuThreshold->setSuffix("%");
-    btnApplyThreshold = new QPushButton("确认");
-    spinMonitorInterval = new QSpinBox();
-    spinMonitorInterval->setRange(5, 300);
-    spinMonitorInterval->setValue(60);
-    spinMonitorInterval->setSuffix(" 秒");
-    spinMonitorInterval->setToolTip("长稳测试建议每 60 秒采集一次，避免 SSH 监测本身造成负载");
-
-    QHBoxLayout *layMonCtrls = new QHBoxLayout();
-    layMonCtrls->addWidget(btnMonitorUsage);
-    layMonCtrls->addWidget(new QLabel("进程:"));
-    layMonCtrls->addWidget(txtMonitorProcess);
-    layMonCtrls->addWidget(new QLabel("阈值:"));
-    layMonCtrls->addWidget(spinCpuThreshold);
-    layMonCtrls->addWidget(btnApplyThreshold);
-    layMonCtrls->addWidget(new QLabel("采样:"));
-    layMonCtrls->addWidget(spinMonitorInterval);
-    layMonCtrls->addStretch(1);
-    layOps->addLayout(layMonCtrls);
-
-    lblCpuUsage = new QLabel("CPU: 0%");
+    lblCpuUsage = new QLabel(QStringLiteral("CPU: 0%"));
     chartCpu = new MonitorChart();
-    chartCpu->setMinimumSize(120, 72);
-    lblMemUsage = new QLabel("MEM: 0%");
+    chartCpu->setMinimumSize(AppStyle::scaled(110), AppStyle::scaled(44));
+    lblMemUsage = new QLabel(QStringLiteral("MEM: 0%"));
     chartMem = new MonitorChart();
-    chartMem->setMinimumSize(120, 72);
-    lblFdUsage = new QLabel("FD: 0");
-    lblMalitlUsage = new QLabel("Mali: 0");
+    chartMem->setMinimumSize(AppStyle::scaled(110), AppStyle::scaled(44));
+    lblFdUsage = new QLabel(QStringLiteral("FD: 0"));
+    lblMalitlUsage = new QLabel(QStringLiteral("Mali: 0"));
     gitDiffReminderTimer = new QTimer(this);
     gitDiffReminderTimer->setInterval(5 * 60 * 1000);
 
     QHBoxLayout *layMonCharts = new QHBoxLayout();
+    layMonCharts->setSpacing(6);
     layMonCharts->addWidget(lblCpuUsage);
     layMonCharts->addWidget(chartCpu, 1);
     layMonCharts->addWidget(lblMemUsage);
     layMonCharts->addWidget(chartMem, 1);
     layMonCharts->addWidget(lblFdUsage);
     layMonCharts->addWidget(lblMalitlUsage);
-    layOps->addLayout(layMonCharts);
+    // 曲线占满标签页剩余高度，标签页变矮时也不会被压成一条线
+    layMonitorTab->addLayout(layMonCharts, 1);
+    tabOps->addTab(wrapOpsPage(pageMonitor), QStringLiteral("监控"));
 
+    layOps->addWidget(tabOps, 1);
     grpOps->setLayout(layOps);
     grpOps->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     grpOps->setMinimumWidth(0);
 
-    QScrollArea *opsScroll = new QScrollArea();
-    opsScroll->setWidgetResizable(true);
-    opsScroll->setFrameShape(QFrame::NoFrame);
-    opsScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    opsScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    opsScroll->setWidget(grpOps);
-    opsScroll->setMinimumHeight(100);
-    opsScroll->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-    
-    // 3. Log Output + interactive command line (same console surface)
-    QGroupBox *grpLog = new QGroupBox("Git 输出");
+    // 4. 输出区：通讯状态与「问 DeepSeek」合并到同一行工具条
+    QGroupBox *grpLog = new QGroupBox(QStringLiteral("Git 输出"));
     QVBoxLayout *layLog = new QVBoxLayout();
-    QHBoxLayout *layNetBusy = new QHBoxLayout();
-    layNetBusy->addWidget(lblGitNetworkStatus, 1);
-    layNetBusy->addWidget(barGitNetworkBusy, 2);
-    layNetBusy->addWidget(btnGitCancelNetwork);
-    layLog->addLayout(layNetBusy);
+    layLog->setContentsMargins(0, 0, 0, 0);
+    QHBoxLayout *layLogBar = new QHBoxLayout();
+    layLogBar->setSpacing(6);
+    layLogBar->addWidget(lblGitNetworkStatus, 1);
+    layLogBar->addWidget(barGitNetworkBusy, 2);
+    layLogBar->addStretch(1);
+    layLogBar->addWidget(btnGitCancelNetwork);
+    layLogBar->addWidget(btnGitAskDeepSeek);
+    layLog->addLayout(layLogBar);
 
     QFrame *consoleFrame = new QFrame();
     consoleFrame->setObjectName(QStringLiteral("gitConsoleFrame"));
@@ -2289,7 +2354,7 @@ QWidget* MainWindow::createGitPage()
     QVBoxLayout *layConsole = new QVBoxLayout(consoleFrame);
     layConsole->setContentsMargins(4, 4, 4, 4);
     layConsole->setSpacing(0);
-    txtGitLog->setMinimumHeight(80);
+    txtGitLog->setMinimumHeight(AppStyle::scaled(24));
     layConsole->addWidget(txtGitLog, 1);
 
     QFrame *cmdSep = new QFrame();
@@ -2314,27 +2379,25 @@ QWidget* MainWindow::createGitPage()
     layConsole->addWidget(lblGitConsoleCwd);
     updateGitConsoleCwdLabel();
 
-    QHBoxLayout *layAskHelp = new QHBoxLayout();
-    layAskHelp->setContentsMargins(0, 6, 0, 0);
-    layAskHelp->addWidget(btnGitAskDeepSeek);
-    layAskHelp->addStretch(1);
     layLog->addWidget(consoleFrame, 1);
-    layLog->addLayout(layAskHelp);
     grpLog->setLayout(layLog);
-    grpLog->setMinimumHeight(140);
     grpLog->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 
     QSplitter *gitSplitter = new QSplitter(Qt::Vertical);
     gitSplitter->setChildrenCollapsible(false);
-    gitSplitter->addWidget(topPane);
-    gitSplitter->addWidget(opsScroll);
+    gitSplitter->addWidget(grpRepo);
+    gitSplitter->addWidget(grpGoals);
+    gitSplitter->addWidget(grpOps);
     gitSplitter->addWidget(grpLog);
-    gitSplitter->setStretchFactor(0, 3);
-    gitSplitter->setStretchFactor(1, 2);
-    gitSplitter->setStretchFactor(2, 2);
-    gitSplitter->setSizes({420, 280, 220});
+    gitSplitter->setStretchFactor(0, 0);
+    gitSplitter->setStretchFactor(1, 3);
+    gitSplitter->setStretchFactor(2, 0);
+    gitSplitter->setStretchFactor(3, 2);
+    gitSplitter->setSizes({AppStyle::scaled(136), AppStyle::scaled(200),
+                           AppStyle::scaled(232), AppStyle::scaled(220)});
 
     pageLayout->addWidget(gitSplitter, 1);
+
     return page;
 }
 
@@ -7496,7 +7559,9 @@ void MainWindow::setGitNetworkBusy(bool busy, const QString &statusText)
         barGitNetworkBusy->setVisible(busy);
     }
     if (btnGitCancelNetwork) {
+        // 空闲时不占位，工具条只留「问 DeepSeek」，忙时才出现取消入口
         btnGitCancelNetwork->setEnabled(busy);
+        btnGitCancelNetwork->setVisible(busy);
     }
 
     const bool enableNetBtns = !busy;
@@ -9833,6 +9898,27 @@ QString MainWindow::collectUncommittedContextForAi(const QString &workDir, QStri
         return {};
     }
 
+    QStringList realStatus;
+    QStringList sandboxStatus;
+    const QStringList statusLines = statusOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    for (const QString &line : statusLines) {
+        QString path;
+        if (line.size() >= 4)
+            path = line.mid(3);
+        const int arrow = path.indexOf(QStringLiteral(" -> "));
+        if (arrow >= 0)
+            path = path.mid(arrow + 4);
+        if (path.size() >= 2 && path.startsWith(QLatin1Char('"')) && path.endsWith(QLatin1Char('"')))
+            path = path.mid(1, path.size() - 2);
+        if (GitStageGuard::isLocalSandboxPath(path.trimmed()))
+            sandboxStatus << line;
+        else
+            realStatus << line;
+    }
+    const bool onlySandboxLeftovers = realStatus.isEmpty() && !sandboxStatus.isEmpty();
+    if (!sandboxStatus.isEmpty() && !onlySandboxLeftovers)
+        statusOut = realStatus.join(QLatin1Char('\n'));
+
     QString logOut;
     captureGitOutput(workDir,
                      QStringList{QStringLiteral("log"), QStringLiteral("-5"), QStringLiteral("--oneline")},
@@ -9869,6 +9955,10 @@ QString MainWindow::collectUncommittedContextForAi(const QString &workDir, QStri
     context += QStringLiteral("【最近提交】\n");
     context += logOut.trimmed().isEmpty() ? QStringLiteral("(无)\n") : logOut.trimmed() + QLatin1Char('\n');
     context += QStringLiteral("\n【status --porcelain】\n");
+    if (onlySandboxLeftovers) {
+        context += QStringLiteral("（仅本地预览/沙箱文件，不是产品改动；暂存审查将写入忽略规则，"
+                                  "提交说明不要写这些文件）\n");
+    }
     context += statusOut.trimmed() + QLatin1Char('\n');
     context += QStringLiteral("\n【diff --stat】\n");
     context += (statOut.trimmed().isEmpty() ? QStringLiteral("(无)") : statOut.trimmed()) + QLatin1Char('\n');
@@ -10222,6 +10312,7 @@ QString MainWindow::commitMsgSystemPrompt() const
         "2) 1～2 句，说明做了什么或解决了什么问题，不要流水账列文件名；\n"
         "3) 风格贴近最近提交；改动杂乱时概括主线，次要改动可一句带过；\n"
         "4) 不夸大、不编造：diff 里没有的成果不要写；不确定的细节宁可省略也不要猜测。\n"
+        "5) .workbuddy/ 等本地预览/沙箱文件不是产品改动，不要写进提交说明。\n"
         "\n"
         "对外表述准则（必须遵守）：\n"
         "A. 不要写无业务含义的内部实现细节：随意选取的寄存器号（如 8192）、临时变量名、"

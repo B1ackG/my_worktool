@@ -151,19 +151,21 @@ GitStageReviewDialog::GitStageReviewDialog(const QString &repoDir,
     layout->addLayout(quickRow);
 
     m_lblAutoIgnore = new QLabel(
-        QStringLiteral("未勾选：确认后写入 .gitignore（有扩展名 → *.ext；无扩展名 → 相对路径+文件名），"
-                       "但「工程引用」的未勾选项不写忽略规则。"
+        QStringLiteral("未勾选：确认后写入 .gitignore，避免这些文件继续出现在「未提交」里。"
+                       "杂项扩展名 → *.ext；未跟踪的源码/图片 → 精确相对路径（不会写 *.cpp / *.png）；"
+                       "无扩展名 → 相对路径+文件名；本地预览目录（.workbuddy/ 等）→ 整目录。"
+                       "「工程引用」和「已跟踪的工程源码」未勾选只表示本次不提交，不写忽略。"
                        "「危险」默认不勾，但用户与 DeepSeek 可勾选并以 git add -f 强制暂存。"
-                       "确认后会对「已跟踪、未勾选且应忽略」的路径执行 git rm --cached（不删文件）。"),
+                       "需要把已跟踪的忽略文件移出索引时，再勾选下方「从索引取消跟踪」。"),
         this);
     m_lblAutoIgnore->setWordWrap(true);
     layout->addWidget(m_lblAutoIgnore);
 
     m_chkUncacheBlocked = new QCheckBox(
         QStringLiteral("从索引取消跟踪：已跟踪且匹配忽略规则的路径 (git rm --cached，不删文件)"), this);
-    m_chkUncacheBlocked->setChecked(true);
+    m_chkUncacheBlocked->setChecked(false);
     m_chkUncacheBlocked->setToolTip(
-        QStringLiteral("默认开启。对当前已在 Git 索引中、且匹配 .gitignore / 无扩展名规则的文件取消跟踪。"));
+        QStringLiteral("默认关闭。勾选后，对当前已在 Git 索引中、且匹配 .gitignore / 沙箱目录 / 无扩展名规则的文件执行 git rm --cached（不删文件）。平时靠 AI 审核勾选即可，不必每次取消跟踪。"));
     layout->addWidget(m_chkUncacheBlocked);
 
     auto *btnRow = new QHBoxLayout;
@@ -246,14 +248,8 @@ QStringList GitStageReviewDialog::pathsForIgnoreSuggestion() const
         // 已勾选 = 用户/AI 要提交，不要写入 ignore。
         if (checked)
             continue;
-        // 工程引用的资源只是「这次先不提交」，不应据此给全仓库加 *.png 之类的通配规则。
-        if (e.referenced)
+        if (!GitStageGuard::shouldSuggestIgnore(e))
             continue;
-        if (e.risk == GitStageRisk::Blocked) {
-            if (GitStageGuard::isExtensionLessDangerous(e.path, nullptr))
-                paths << e.path;
-            continue;
-        }
         paths << e.path;
     }
     return paths;
@@ -316,6 +312,8 @@ void GitStageReviewDialog::startDeepSeekClassify(bool interactive)
         "6) 规则原因含「工程引用」的路径，表示该文件被 .qrc/.ui/.pro/.pri 引用，"
         "是工程实际使用的资源（图片、qml、字体等），即使命中忽略规则也应 stage=true。\n"
         "7) 「匹配忽略规则: !xxx」这类否定规则表示文件**未被忽略**，不要当作应忽略处理。\n"
+        "8) `.workbuddy/` 等本地预览/沙箱目录是本机调试产物，默认 stage=false；"
+        "不要因为里面有 .cpp 就建议提交。\n"
         "只输出 JSON，不要 Markdown，不要解释。格式：\n"
         "{\"files\":[{\"path\":\"相对路径\",\"stage\":true,\"reason\":\"一句话中文原因\"}]}\n"
         "必须为输入中的每个 path 给出一条；path 必须与输入完全一致。");
@@ -544,8 +542,9 @@ void GitStageReviewDialog::onAcceptClicked()
         const QTableWidgetItem *item = m_table->item(row, ColCheck);
         const bool checked = item && item->checkState() == Qt::Checked;
 
-        // 仅对未勾选的已跟踪危险项做 rm --cached；已勾选表示要保留/强制暂存。
-        if (e.risk == GitStageRisk::Blocked && !e.untracked && !checked)
+        // 未勾选的已跟踪危险/沙箱项：rm --cached。已勾选表示要保留/强制暂存。
+        if (!e.untracked && !checked
+            && (e.risk == GitStageRisk::Blocked || GitStageGuard::isLocalSandboxPath(e.path)))
             m_blockedTrackedPaths << e.path;
 
         if (!checked)
@@ -582,7 +581,7 @@ void GitStageReviewDialog::onAcceptClicked()
     if (m_appendIgnore) {
         const QMessageBox::StandardButton reply = QMessageBox::question(
             this, QStringLiteral("写入 .gitignore"),
-            QStringLiteral("以下未勾选文件类型将追加到 .gitignore，之后同类文件将视为危险：\n\n%1\n\n是否继续？")
+            QStringLiteral("以下忽略规则将追加到 .gitignore，未勾选文件将不再出现在「未提交」列表中：\n\n%1\n\n是否继续？")
                 .arg(m_ignorePatterns.join(QLatin1Char('\n'))),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
         if (reply != QMessageBox::Yes) {

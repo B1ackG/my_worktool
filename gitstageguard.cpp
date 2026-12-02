@@ -9,6 +9,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSet>
+#include <QStringList>
 #include <QTextStream>
 
 namespace {
@@ -52,9 +53,29 @@ bool isDeployBackupPath(const QString &path)
     return pathUnderDir(path, QStringLiteral("备份"));
 }
 
+QString localSandboxIgnorePattern(const QString &path)
+{
+    static const QStringList kDirs = {
+        QStringLiteral(".workbuddy"),
+    };
+    const QString p = normalizeRepoPath(path);
+    for (const QString &dir : kDirs) {
+        if (pathUnderDir(p, dir))
+            return dir + QLatin1Char('/');
+    }
+    return {};
+}
+
+bool isMonitorLogsPath(const QString &path)
+{
+    const QString p = normalizeRepoPath(path);
+    return pathUnderDir(p, QStringLiteral("monitor_logs"))
+        || p.contains(QLatin1String("/monitor_logs/"));
+}
+
 /**
- * Image / media / font assets. Writing a global "*.png" into .gitignore breaks Qt projects
- * whose .qrc references those files, so these are never auto-ignored even when unchecked.
+ * Image / media / font assets. A global "*.png" would break Qt projects whose .qrc
+ * references those files, so declined leftovers use an exact relative path instead.
  */
 bool isAssetLikeExtension(const QString &extensionLower)
 {
@@ -293,6 +314,12 @@ bool GitStageGuard::isBlockedPath(const QString &repoDir, const QString &path, Q
         return true;
     }
 
+    if (!localSandboxIgnorePattern(p).isEmpty()) {
+        if (reason)
+            *reason = QStringLiteral("本地预览/沙箱目录");
+        return true;
+    }
+
     if (isExtensionLessDangerous(p, reason))
         return true;
 
@@ -499,6 +526,11 @@ QVector<GitStageEntry> GitStageGuard::collectPending(const QString &repoDir, QSt
             entry.reason = QStringLiteral("部署备份目录");
             continue;
         }
+        if (!localSandboxIgnorePattern(entry.path).isEmpty()) {
+            entry.risk = GitStageRisk::Blocked;
+            entry.reason = QStringLiteral("本地预览/沙箱目录");
+            continue;
+        }
         QString noExtReason;
         if (isExtensionLessDangerous(entry.path, &noExtReason)) {
             entry.risk = GitStageRisk::Blocked;
@@ -554,6 +586,30 @@ bool GitStageGuard::isSourceLikeExtension(const QString &extensionLower)
     return kSource.contains(extensionLower);
 }
 
+bool GitStageGuard::isLocalSandboxPath(const QString &path)
+{
+    return !localSandboxIgnorePattern(path).isEmpty();
+}
+
+bool GitStageGuard::shouldSuggestIgnore(const GitStageEntry &entry)
+{
+    if (entry.referenced)
+        return false;
+    if (isLocalSandboxPath(entry.path) || isDeployBackupPath(entry.path)
+        || isMonitorLogsPath(entry.path) || isExtensionLessDangerous(entry.path, nullptr)) {
+        return true;
+    }
+    // Already covered by an existing ignore rule; uncache is enough.
+    if (entry.risk == GitStageRisk::Blocked)
+        return false;
+    if (!entry.untracked) {
+        const QString ext = extensionLower(entry.path);
+        if (isSourceLikeExtension(ext) || isAssetLikeExtension(ext))
+            return false;
+    }
+    return true;
+}
+
 QStringList GitStageGuard::suggestIgnorePatterns(const QStringList &paths, bool skipSourceLike)
 {
     QSet<QString> patterns;
@@ -563,13 +619,20 @@ QStringList GitStageGuard::suggestIgnorePatterns(const QStringList &paths, bool 
         if (path.isEmpty() || path == QLatin1String(".gitignore"))
             continue;
 
-        if (pathUnderDir(path, QStringLiteral("monitor_logs"))
-            || path.contains(QLatin1String("/monitor_logs/"))) {
+        if (isMonitorLogsPath(path)) {
             patterns.insert(QStringLiteral("monitor_logs/"));
+            continue;
         }
 
         if (isDeployBackupPath(path)) {
             patterns.insert(QStringLiteral("备份/"));
+            continue;
+        }
+
+        const QString sandbox = localSandboxIgnorePattern(path);
+        if (!sandbox.isEmpty()) {
+            patterns.insert(sandbox);
+            continue;
         }
 
         if (matchesKnownLogName(path)) {
@@ -582,8 +645,12 @@ QStringList GitStageGuard::suggestIgnorePatterns(const QStringList &paths, bool 
         const bool noExt = (dot < 0);
 
         if (!noExt) {
-            if (skipSourceLike && (isSourceLikeExtension(ext) || isAssetLikeExtension(ext)))
+            if (skipSourceLike && (isSourceLikeExtension(ext) || isAssetLikeExtension(ext))) {
+                // Never write *.cpp / *.png; pin the declined leftover by exact path
+                // so git status no longer reports it as uncommitted.
+                patterns.insert(path);
                 continue;
+            }
             if (!ext.isEmpty())
                 patterns.insert(QStringLiteral("*.") + ext);
             continue;
