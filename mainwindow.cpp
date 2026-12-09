@@ -425,6 +425,201 @@ bool startDetachedInTerminal(const QString &workDir, const QStringList &args)
     return false;
 }
 
+QString convertGitRemoteUrlProtocol(const QString &urlIn);
+
+QString stripGitCloneSuffix(QString name)
+{
+    name = name.trimmed();
+    while (name.endsWith(QLatin1Char('/')) || name.endsWith(QLatin1Char('\\')))
+        name.chop(1);
+    if (name.endsWith(QLatin1String(".git"), Qt::CaseInsensitive))
+        name.chop(4);
+    return name;
+}
+
+QString sanitizeGitCloneFolderName(QString name)
+{
+    name = stripGitCloneSuffix(name);
+    name.replace(QRegularExpression(QStringLiteral(R"([<>:"/\\|?*\x00])")), QStringLiteral("-"));
+    while (name.endsWith(QLatin1Char('.')) || name.endsWith(QLatin1Char(' ')))
+        name.chop(1);
+    return name.trimmed();
+}
+
+QString lastGitClonePathSegment(const QString &path)
+{
+    const QString cleaned = stripGitCloneSuffix(path);
+    const int slash = qMax(cleaned.lastIndexOf(QLatin1Char('/')),
+                           cleaned.lastIndexOf(QLatin1Char(':')));
+    return sanitizeGitCloneFolderName(slash >= 0 ? cleaned.mid(slash + 1) : cleaned);
+}
+
+struct GitCloneSource {
+    QString httpsUrl;
+    QString sshUrl;
+    QString folderName;
+    bool github = false;
+};
+
+bool parseGitCloneSource(QString raw, GitCloneSource *out, QString *errorOut)
+{
+    if (!out)
+        return false;
+    *out = GitCloneSource();
+
+    raw = raw.trimmed();
+    raw.remove(QLatin1Char('"'));
+    raw.remove(QLatin1Char('\''));
+    raw = raw.split(QRegularExpression(QStringLiteral(R"([\r\n])")),
+                    Qt::SkipEmptyParts).value(0).trimmed();
+
+    if (raw.startsWith(QLatin1String("git clone"), Qt::CaseInsensitive)) {
+        const QStringList parts = raw.split(QRegularExpression(QStringLiteral(R"(\s+)")),
+                                            Qt::SkipEmptyParts);
+        for (int i = 1; i < parts.size(); ++i) {
+            if (!parts.at(i).startsWith(QLatin1Char('-'))) {
+                raw = parts.at(i);
+                break;
+            }
+        }
+    }
+
+    while (raw.endsWith(QLatin1Char('/')) || raw.endsWith(QLatin1Char('\\')))
+        raw.chop(1);
+
+    if (raw.isEmpty()) {
+        if (errorOut)
+            *errorOut = QStringLiteral("请输入 GitHub 地址或 git 仓库 URL。");
+        return false;
+    }
+
+    QString owner;
+    QString repo;
+    static const QRegularExpression githubRe(
+        QStringLiteral(R"(github\.com[:/]+([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+))"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch gh = githubRe.match(raw);
+    if (gh.hasMatch()) {
+        owner = gh.captured(1);
+        repo = stripGitCloneSuffix(gh.captured(2));
+    } else {
+        static const QRegularExpression shortRe(
+            QStringLiteral(R"(^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$)"));
+        const QRegularExpressionMatch sh = shortRe.match(raw);
+        if (sh.hasMatch() && !sh.captured(1).contains(QLatin1Char('.'))) {
+            owner = sh.captured(1);
+            repo = stripGitCloneSuffix(sh.captured(2));
+        }
+    }
+
+    if (!owner.isEmpty() && !repo.isEmpty()) {
+        out->github = true;
+        out->folderName = sanitizeGitCloneFolderName(repo);
+        out->httpsUrl = QStringLiteral("https://github.com/%1/%2.git").arg(owner, repo);
+        out->sshUrl = QStringLiteral("git@github.com:%1/%2.git").arg(owner, repo);
+        return true;
+    }
+
+    const bool sshForm = raw.startsWith(QLatin1String("git@"))
+                         || raw.startsWith(QLatin1String("ssh://"), Qt::CaseInsensitive);
+    const bool httpForm = raw.startsWith(QLatin1String("http://"), Qt::CaseInsensitive)
+                          || raw.startsWith(QLatin1String("https://"), Qt::CaseInsensitive);
+    if (!sshForm && !httpForm) {
+        if (errorOut)
+            *errorOut = QStringLiteral("无法识别该地址。可粘贴 GitHub 链接、owner/repo，或完整 git URL。");
+        return false;
+    }
+
+    out->folderName = lastGitClonePathSegment(raw);
+    if (out->folderName.isEmpty()) {
+        if (errorOut)
+            *errorOut = QStringLiteral("无法从地址推断文件夹名，请手动填写。");
+        return false;
+    }
+
+    const QString converted = convertGitRemoteUrlProtocol(raw);
+    if (sshForm) {
+        out->sshUrl = raw;
+        out->httpsUrl = converted;
+    } else {
+        out->httpsUrl = raw;
+        out->sshUrl = converted;
+    }
+    return true;
+}
+
+QString gitCloneUrlForProtocol(const GitCloneSource &src, bool useSsh, QString *warningOut = nullptr)
+{
+    if (useSsh) {
+        if (!src.sshUrl.isEmpty())
+            return src.sshUrl;
+        if (warningOut)
+            *warningOut = QStringLiteral("该地址无法转成 SSH，将按原地址克隆。");
+        return src.httpsUrl;
+    }
+    if (!src.httpsUrl.isEmpty())
+        return src.httpsUrl;
+    if (warningOut)
+        *warningOut = QStringLiteral("该地址无法转成 HTTPS，将按原地址克隆。");
+    return src.sshUrl;
+}
+
+bool looksLikeGitCloneSource(const QString &text)
+{
+    GitCloneSource src;
+    return parseGitCloneSource(text, &src, nullptr);
+}
+
+QString normalizeGitRemoteUrlKey(QString url)
+{
+    url = stripGitCloneSuffix(url.trimmed());
+    url.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    if (url.startsWith(QLatin1String("git@"))) {
+        url.replace(QLatin1Char(':'), QStringLiteral("/"), Qt::CaseSensitive);
+        url.replace(0, 4, QStringLiteral("https://"));
+    } else if (url.startsWith(QLatin1String("ssh://git@"), Qt::CaseInsensitive)) {
+        url = QStringLiteral("https://") + url.mid(QStringLiteral("ssh://git@").size());
+    }
+    return url.toLower();
+}
+
+bool sameGitRemoteRepo(const QString &a, const QString &b)
+{
+    if (a.trimmed().isEmpty() || b.trimmed().isEmpty())
+        return false;
+    return normalizeGitRemoteUrlKey(a) == normalizeGitRemoteUrlKey(b);
+}
+
+QString pickFollowBranch(const QString &branchRemoteOutput, const QString &remoteName)
+{
+    const QString prefix = remoteName + QLatin1Char('/');
+    QString headBranch;
+    QStringList names;
+    const QStringList lines = branchRemoteOutput.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    for (QString line : lines) {
+        line = line.trimmed();
+        const int arrow = line.indexOf(QStringLiteral("->"));
+        if (arrow >= 0) {
+            const QString dest = line.mid(arrow + 2).trimmed();
+            if (dest.startsWith(prefix))
+                headBranch = dest.mid(prefix.size());
+            continue;
+        }
+        if (line.startsWith(prefix)) {
+            const QString name = line.mid(prefix.size());
+            if (!name.isEmpty() && name != QLatin1String("HEAD"))
+                names << name;
+        }
+    }
+    if (!headBranch.isEmpty())
+        return headBranch;
+    if (names.contains(QStringLiteral("main")))
+        return QStringLiteral("main");
+    if (names.contains(QStringLiteral("master")))
+        return QStringLiteral("master");
+    return names.value(0);
+}
+
 /** Convert git remote URL between SSH and HTTPS. Empty if unrecognized. */
 QString convertGitRemoteUrlProtocol(const QString &urlIn)
 {
@@ -1570,6 +1765,12 @@ void MainWindow::createWidgets()
     // loadGitHistory(); // Call this later or here? Better here.
     
     btnGitSelectDir = new QPushButton("选择目录");
+    btnGitOpenDir = new QPushButton(QStringLiteral("打开目录"));
+    btnGitOpenDir->setToolTip(QStringLiteral("在系统文件管理器中打开当前选中的仓库路径"));
+    btnGitClone = new QPushButton(QStringLiteral("克隆 GitHub"));
+    btnGitClone->setToolTip(
+        QStringLiteral("从 GitHub（或其它 git 地址）克隆到本地，并加入记忆列表"));
+    AppStyle::tint(btnGitClone, AppStyle::Blue);
     btnGitRemoveHistory = new QPushButton("删除记忆");
     btnGitRemoveHistory->setToolTip("从记忆列表中移除当前选中的仓库路径（不删除磁盘目录）");
 
@@ -2096,7 +2297,9 @@ QWidget* MainWindow::createGitPage()
     layRepoPath->setSpacing(6);
     layRepoPath->addWidget(new QLabel(QStringLiteral("路径:")));
     layRepoPath->addWidget(cmbGitDir, 1);
+    layRepoPath->addWidget(btnGitOpenDir);
     layRepoPath->addWidget(btnGitSelectDir);
+    layRepoPath->addWidget(btnGitClone);
     layRepoPath->addWidget(btnGitRemoveHistory);
     layRepo->addLayout(layRepoPath);
 
@@ -2684,6 +2887,13 @@ void MainWindow::createMenus()
     connect(actOpenRepo, &QAction::triggered, this, [this]() {
         navWidget->setCurrentRow(2);
         onGitSelectDirClicked();
+    });
+
+    QAction *actRevealRepo = fileMenu->addAction(QStringLiteral("打开当前仓库文件夹"));
+    actRevealRepo->setToolTip(QStringLiteral("在系统文件管理器中打开当前选中的仓库路径"));
+    connect(actRevealRepo, &QAction::triggered, this, [this]() {
+        navWidget->setCurrentRow(2);
+        onGitOpenDirClicked();
     });
 
     QAction *actOpenDaily = fileMenu->addAction(QStringLiteral("打开日报"));
@@ -3659,6 +3869,8 @@ void MainWindow::createConnections()
 
     // Git Connections
     connect(btnGitSelectDir, &QPushButton::clicked, this, &MainWindow::onGitSelectDirClicked);
+    connect(btnGitOpenDir, &QPushButton::clicked, this, &MainWindow::onGitOpenDirClicked);
+    connect(btnGitClone, &QPushButton::clicked, this, &MainWindow::onGitCloneClicked);
     connect(btnGitRemoveHistory, &QPushButton::clicked, this, &MainWindow::onGitRemoveHistoryClicked);
     connect(cmbGitRepoMain, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
         if (gitRepoMetaRefreshing || !cmbGitRepoMain)
@@ -6309,6 +6521,370 @@ void MainWindow::onGitSelectDirClicked() {
     }
 }
 
+void MainWindow::onGitOpenDirClicked()
+{
+    QString pathError;
+    QString dirPath = currentGitWorkDir(&pathError);
+    if (dirPath.isEmpty()) {
+        QMessageBox::information(this, QStringLiteral("打开目录"),
+                                 pathError.isEmpty() ? QStringLiteral("请先选择 Git 仓库目录。")
+                                                     : pathError);
+        return;
+    }
+
+    const QFileInfo fi(dirPath);
+    if (fi.isFile())
+        dirPath = fi.absolutePath();
+
+    if (QDesktopServices::openUrl(QUrl::fromLocalFile(dirPath))) {
+        if (txtGitLog) {
+            txtGitLog->append(QStringLiteral("<font color='gray'>[仓库] 已打开 %1</font>")
+                                  .arg(QDir::toNativeSeparators(dirPath).toHtmlEscaped()));
+        }
+        return;
+    }
+
+    const QString msg = QStringLiteral("无法调用系统文件管理器打开目录：\n%1")
+                            .arg(QDir::toNativeSeparators(dirPath));
+    if (txtGitLog) {
+        txtGitLog->append(
+            QStringLiteral("<font color='orange'>[仓库] %1</font>").arg(msg.toHtmlEscaped()));
+    }
+    QMessageBox::information(this, QStringLiteral("打开目录"), msg);
+}
+
+void MainWindow::onGitCloneClicked()
+{
+    if (gitNetworkBusy) {
+        QMessageBox::information(this, QStringLiteral("克隆 GitHub"),
+                                 QStringLiteral("已有 git 远程通讯进行中，请先等待或点「取消通讯」。"));
+        return;
+    }
+
+    QSettings settings(QStringLiteral("LiChenYang"), QStringLiteral("LinuxHelper"));
+    QString parentDir = settings.value(QStringLiteral("GitCloneParentDir")).toString().trimmed();
+    if (parentDir.isEmpty() || !QDir(parentDir).exists()) {
+        const QString current = cmbGitDir ? cmbGitDir->currentText().trimmed() : QString();
+        if (!current.isEmpty())
+            parentDir = QFileInfo(QDir(current).absolutePath()).absolutePath();
+    }
+    if (parentDir.isEmpty() || !QDir(parentDir).exists())
+        parentDir = QDir::homePath();
+
+    QDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("克隆 GitHub 仓库"));
+    dlg.resize(AppStyle::scaled(560), AppStyle::scaled(260));
+    auto *layout = new QVBoxLayout(&dlg);
+
+    auto *hint = new QLabel(
+        QStringLiteral("粘贴 GitHub 链接或 owner/repo。自己的仓库请用 SSH；"
+                       "本机 HTTPS 常常连不上 github.com:443，看起来会像没反应。"),
+        &dlg);
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+
+    auto *form = new QFormLayout();
+    auto *txtUrl = new QLineEdit(&dlg);
+    txtUrl->setPlaceholderText(QStringLiteral("https://github.com/user/repo.git  或  git@github.com:user/repo.git"));
+    txtUrl->setClearButtonEnabled(true);
+
+    auto *cmbProtocol = new QComboBox(&dlg);
+    NoWheelFilter::install(cmbProtocol);
+    cmbProtocol->addItem(QStringLiteral("SSH（GitHub 私有仓库）"), true);
+    cmbProtocol->addItem(QStringLiteral("HTTPS"), false);
+
+    auto *txtTarget = new QLineEdit(&dlg);
+    txtTarget->setPlaceholderText(QStringLiteral("例如 D:\\624"));
+    txtTarget->setClearButtonEnabled(true);
+    auto *btnBrowseTarget = new QPushButton(QStringLiteral("浏览…"), &dlg);
+    auto *targetRow = new QWidget(&dlg);
+    auto *targetLay = new QHBoxLayout(targetRow);
+    targetLay->setContentsMargins(0, 0, 0, 0);
+    targetLay->setSpacing(6);
+    targetLay->addWidget(txtTarget, 1);
+    targetLay->addWidget(btnBrowseTarget);
+
+    auto *chkShallow = new QCheckBox(QStringLiteral("只要最新代码（浅克隆，更快）"), &dlg);
+    chkShallow->setChecked(true);
+    chkShallow->setToolTip(QStringLiteral("只拉最近一次提交。GitHub 较慢时请保持勾选，完整历史可能要十几分钟。"));
+    auto *chkSubmodules = new QCheckBox(QStringLiteral("同时拉取子模块"), &dlg);
+
+    form->addRow(QStringLiteral("仓库地址:"), txtUrl);
+    form->addRow(QStringLiteral("协议:"), cmbProtocol);
+    form->addRow(QStringLiteral("克隆到:"), targetRow);
+    form->addRow(QString(), chkShallow);
+    form->addRow(QString(), chkSubmodules);
+    layout->addLayout(form);
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("开始克隆"));
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+
+    QString lastAutoTarget;
+    auto suggestedTarget = [&]() -> QString {
+        GitCloneSource src;
+        if (!parseGitCloneSource(txtUrl->text(), &src, nullptr) || src.folderName.isEmpty())
+            return {};
+        return QDir(parentDir).absoluteFilePath(src.folderName);
+    };
+    auto refreshTarget = [&]() {
+        const QString suggested = suggestedTarget();
+        if (suggested.isEmpty())
+            return;
+        if (txtTarget->text().trimmed().isEmpty()
+            || QDir::cleanPath(QDir::fromNativeSeparators(txtTarget->text().trimmed()))
+                   == QDir::cleanPath(lastAutoTarget)) {
+            lastAutoTarget = suggested;
+            txtTarget->setText(QDir::toNativeSeparators(suggested));
+        }
+    };
+
+    connect(txtUrl, &QLineEdit::textChanged, &dlg, [&](const QString &) {
+        GitCloneSource src;
+        if (parseGitCloneSource(txtUrl->text(), &src, nullptr) && src.github)
+            cmbProtocol->setCurrentIndex(0);
+        refreshTarget();
+    });
+    connect(txtTarget, &QLineEdit::textEdited, &dlg, [&](const QString &) { lastAutoTarget.clear(); });
+    connect(btnBrowseTarget, &QPushButton::clicked, &dlg, [&]() {
+        GitCloneSource src;
+        parseGitCloneSource(txtUrl->text(), &src, nullptr);
+        const QString start = txtTarget->text().trimmed().isEmpty()
+                                  ? parentDir
+                                  : txtTarget->text().trimmed();
+        QString dir = QFileDialog::getExistingDirectory(
+            &dlg, QStringLiteral("选择克隆到的目录（仓库根目录）"), start);
+        if (dir.isEmpty())
+            return;
+        if (QFileInfo(dir).fileName().isEmpty() && !src.folderName.isEmpty())
+            dir = QDir(dir).absoluteFilePath(src.folderName);
+        lastAutoTarget.clear();
+        txtTarget->setText(QDir::toNativeSeparators(dir));
+    });
+
+    if (QClipboard *clip = QGuiApplication::clipboard()) {
+        const QString clipText = clip->text().trimmed();
+        if (looksLikeGitCloneSource(clipText)) {
+            txtUrl->setText(clipText.split(QRegularExpression(QStringLiteral(R"([\r\n])")),
+                                           Qt::SkipEmptyParts).value(0).trimmed());
+        }
+    }
+    refreshTarget();
+    txtUrl->setFocus();
+    txtUrl->selectAll();
+
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+
+    GitCloneSource src;
+    QString parseError;
+    if (!parseGitCloneSource(txtUrl->text(), &src, &parseError)) {
+        QMessageBox::warning(this, QStringLiteral("克隆 GitHub"), parseError);
+        return;
+    }
+
+    QString protoWarning;
+    const bool useSsh = cmbProtocol->currentData().toBool();
+    const QString cloneUrl = gitCloneUrlForProtocol(src, useSsh, &protoWarning);
+    if (cloneUrl.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("克隆 GitHub"),
+                             QStringLiteral("无法得到可克隆的地址。"));
+        return;
+    }
+
+    QString target = QDir::cleanPath(QDir::fromNativeSeparators(txtTarget->text().trimmed()));
+    if (target.isEmpty()) {
+        target = QDir(parentDir).absoluteFilePath(src.folderName);
+    }
+    if (target.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("克隆 GitHub"),
+                             QStringLiteral("请填写要克隆到的本地目录，例如 D:\\624。"));
+        return;
+    }
+    if (QFileInfo(target).isFile()) {
+        QMessageBox::warning(this, QStringLiteral("克隆 GitHub"),
+                             QStringLiteral("目标路径已存在，而且是文件：\n%1")
+                                 .arg(QDir::toNativeSeparators(target)));
+        return;
+    }
+
+    const QString parent = QFileInfo(target).absolutePath();
+    if (!QDir(parent).exists()) {
+        const auto reply = QMessageBox::question(
+            this, QStringLiteral("克隆 GitHub"),
+            QStringLiteral("上级目录不存在，是否创建？\n%1").arg(QDir::toNativeSeparators(parent)),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+        if (reply != QMessageBox::Yes)
+            return;
+        if (!QDir().mkpath(parent)) {
+            QMessageBox::warning(this, QStringLiteral("克隆 GitHub"),
+                                 QStringLiteral("无法创建目录：\n%1").arg(QDir::toNativeSeparators(parent)));
+            return;
+        }
+    }
+
+    settings.setValue(QStringLiteral("GitCloneParentDir"), parent);
+
+    if (isGitRepository(target)) {
+        if (!gitRevExists(target, QStringLiteral("HEAD"))) {
+            const auto reply = QMessageBox::question(
+                this, QStringLiteral("克隆 GitHub"),
+                QStringLiteral("%1 已经 git init，但还没有任何提交，"
+                               "所以 GitHub 上的代码并没有下来。\n\n是否现在拉取远程内容？")
+                    .arg(QDir::toNativeSeparators(target)),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+            if (reply == QMessageBox::Yes)
+                fillEmptyGitRepoFromClone(target, cloneUrl, chkShallow->isChecked());
+            return;
+        }
+        const auto reply = QMessageBox::question(
+            this, QStringLiteral("克隆 GitHub"),
+            QStringLiteral("该目录已经是 Git 仓库，是否加入记忆并打开？\n%1")
+                .arg(QDir::toNativeSeparators(target)),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+        if (reply == QMessageBox::Yes)
+            saveGitHistory(target);
+        return;
+    }
+    if (QFileInfo::exists(target)) {
+        const QStringList entries = QDir(target).entryList(
+            QDir::NoDotAndDotDot | QDir::AllEntries | QDir::Hidden);
+        QStringList visible;
+        for (const QString &name : entries) {
+            if (name != QLatin1String(".git"))
+                visible << name;
+        }
+        if (!visible.isEmpty()) {
+            QMessageBox::warning(this, QStringLiteral("克隆 GitHub"),
+                                 QStringLiteral("目标目录已存在且不是空文件夹：\n%1")
+                                     .arg(QDir::toNativeSeparators(target)));
+            return;
+        }
+    }
+
+    QStringList args;
+    args << QStringLiteral("clone") << QStringLiteral("--progress");
+    if (chkShallow->isChecked())
+        args << QStringLiteral("--depth") << QStringLiteral("1");
+    if (chkSubmodules->isChecked())
+        args << QStringLiteral("--recurse-submodules");
+    args << cloneUrl << QDir::toNativeSeparators(target);
+
+    txtGitLog->append(QStringLiteral("<font color='gray'>[克隆] 目标: %1</font>")
+                          .arg(QDir::toNativeSeparators(target).toHtmlEscaped()));
+    if (!useSsh && src.github) {
+        txtGitLog->append(QStringLiteral(
+            "<font color='orange'>[克隆] GitHub HTTPS 在本机可能连不上，失败请改用 SSH。</font>"));
+    }
+    if (!protoWarning.isEmpty()) {
+        txtGitLog->append(QStringLiteral("<font color='orange'>[克隆] %1</font>")
+                              .arg(protoWarning.toHtmlEscaped()));
+    }
+
+    runGitNetworkCommand(args, 1200000, [this, target](bool ok) {
+        if (!ok) {
+            txtGitLog->append(QStringLiteral(
+                "<font color='red'>[克隆] 失败。自己的 GitHub 仓库请改用 SSH，并确认密钥已加到 GitHub。</font>"));
+            return;
+        }
+        if (!isGitRepository(target)) {
+            txtGitLog->append(QStringLiteral("<font color='red'>[克隆] 完成但未找到 .git：%1</font>")
+                                  .arg(QDir::toNativeSeparators(target).toHtmlEscaped()));
+            return;
+        }
+        saveGitHistory(target);
+        txtGitLog->append(QStringLiteral("<font color='green'>[克隆] 已加入记忆并打开：%1</font>")
+                              .arg(QDir::toNativeSeparators(target).toHtmlEscaped()));
+        onGitRefreshLogClicked();
+    }, parent);
+}
+
+void MainWindow::fillEmptyGitRepoFromClone(const QString &workDir, const QString &cloneUrl,
+                                           bool shallow)
+{
+    const QString absDir = QDir(workDir).absolutePath();
+    QString remoteName = QStringLiteral("GitHub");
+    if (cmbGitRemote && !cmbGitRemote->currentText().trimmed().isEmpty())
+        remoteName = cmbGitRemote->currentText().trimmed();
+
+    QString remotesOut;
+    captureGitOutput(absDir, QStringList() << QStringLiteral("remote") << QStringLiteral("-v"),
+                     &remotesOut, nullptr, 8000);
+    QString matchedRemote;
+    const QStringList remoteLines = remotesOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    for (const QString &line : remoteLines) {
+        const QStringList parts = line.split(QRegularExpression(QStringLiteral(R"(\s+)")),
+                                             Qt::SkipEmptyParts);
+        if (parts.size() < 2)
+            continue;
+        if (sameGitRemoteRepo(parts.at(1), cloneUrl)) {
+            matchedRemote = parts.at(0);
+            break;
+        }
+    }
+
+    if (!matchedRemote.isEmpty()) {
+        remoteName = matchedRemote;
+    } else if (remotesOut.contains(remoteName + QLatin1Char('\t'))
+               || remotesOut.contains(remoteName + QLatin1Char(' '))) {
+        runGitLoggedInDir(absDir,
+                          QStringList() << QStringLiteral("remote") << QStringLiteral("set-url")
+                                        << remoteName << cloneUrl);
+    } else {
+        runGitLoggedInDir(absDir,
+                          QStringList() << QStringLiteral("remote") << QStringLiteral("add")
+                                        << remoteName << cloneUrl);
+    }
+
+    txtGitLog->append(QStringLiteral("<font color='cyan'>[克隆] 空仓库，正在 fetch %1 …</font>")
+                          .arg(remoteName.toHtmlEscaped()));
+    QStringList fetchArgs;
+    fetchArgs << QStringLiteral("fetch") << QStringLiteral("--prune")
+              << QStringLiteral("--progress");
+    if (shallow)
+        fetchArgs << QStringLiteral("--depth") << QStringLiteral("1");
+    fetchArgs << remoteName;
+    runGitNetworkCommand(
+        fetchArgs,
+        1200000,
+        [this, absDir, remoteName](bool ok) {
+            if (!ok) {
+                txtGitLog->append(QStringLiteral(
+                    "<font color='red'>[克隆] 拉取失败。自己的仓库请用 SSH：git@github.com:用户名/仓库.git</font>"));
+                return;
+            }
+            QString branchesOut;
+            captureGitOutput(absDir, QStringList() << QStringLiteral("branch") << QStringLiteral("-r"),
+                             &branchesOut, nullptr, 8000);
+            const QString branch = pickFollowBranch(branchesOut, remoteName);
+            if (branch.isEmpty()) {
+                txtGitLog->append(QStringLiteral(
+                    "<font color='orange'>[克隆] fetch 成功，但没有远程分支，请检查仓库是否为空。</font>"));
+                saveGitHistory(absDir);
+                return;
+            }
+            const QString upstream = remoteName + QLatin1Char('/') + branch;
+            if (!runGitLoggedInDir(absDir,
+                                   QStringList() << QStringLiteral("checkout") << QStringLiteral("-B")
+                                                 << branch << upstream)) {
+                txtGitLog->append(QStringLiteral("<font color='red'>[克隆] 无法签出 %1</font>")
+                                      .arg(upstream.toHtmlEscaped()));
+                return;
+            }
+            runGitLoggedInDir(absDir,
+                              QStringList() << QStringLiteral("branch") << QStringLiteral("-u")
+                                            << upstream << branch);
+            saveGitHistory(absDir);
+            txtGitLog->append(QStringLiteral("<font color='green'>[克隆] 已拉取并打开 %1（%2）</font>")
+                                  .arg(QDir::toNativeSeparators(absDir).toHtmlEscaped(),
+                                       branch.toHtmlEscaped()));
+            onGitRefreshLogClicked();
+        },
+        absDir);
+}
+
 bool MainWindow::runGitCommand(const QStringList &args, bool allowAutoPush) {
     QString pathError;
     const QString workDir = currentGitWorkDir(&pathError);
@@ -7570,6 +8146,7 @@ void MainWindow::setGitNetworkBusy(bool busy, const QString &statusText)
     if (actGitPull) actGitPull->setEnabled(enableNetBtns);
     if (btnGitSmartSync) btnGitSmartSync->setEnabled(enableNetBtns);
     if (actGitRemoteProtocol) actGitRemoteProtocol->setEnabled(enableNetBtns);
+    if (btnGitClone) btnGitClone->setEnabled(enableNetBtns);
 }
 
 void MainWindow::onGitCancelNetworkClicked()
@@ -7585,9 +8162,7 @@ void MainWindow::onGitCancelNetworkClicked()
     if (gitNetworkTimeout) {
         gitNetworkTimeout->stop();
     }
-    if (gitNetworkProcess && gitNetworkProcess->state() != QProcess::NotRunning) {
-        gitNetworkProcess->kill();
-    }
+    stopGitNetworkProcess();
     txtGitLog->append(QStringLiteral("<font color='orange'>[Git] 已跳过 git 通讯。</font>"));
 }
 
@@ -7667,6 +8242,33 @@ void MainWindow::offerGitNetworkRetry(const QString &reason)
     }
 }
 
+void MainWindow::bumpGitNetworkIdleTimer()
+{
+    if (!gitNetworkBusy || !gitNetworkTimeout)
+        return;
+    gitNetworkTimeout->start(qMax(1000, gitNetworkLastTimeoutMs));
+}
+
+void MainWindow::stopGitNetworkProcess()
+{
+    if (!gitNetworkProcess || gitNetworkProcess->state() == QProcess::NotRunning)
+        return;
+#ifdef Q_OS_WIN
+    const qint64 pid = gitNetworkProcess->processId();
+    if (pid > 0) {
+        QProcess killer;
+        killer.start(QStringLiteral("taskkill"),
+                     QStringList() << QStringLiteral("/PID") << QString::number(pid)
+                                   << QStringLiteral("/T") << QStringLiteral("/F"));
+        killer.waitForFinished(4000);
+        return;
+    }
+#endif
+    gitNetworkProcess->terminate();
+    if (!gitNetworkProcess->waitForFinished(1500))
+        gitNetworkProcess->kill();
+}
+
 void MainWindow::runGitNetworkCommand(const QStringList &args, int timeoutMs,
                                       const std::function<void(bool ok)> &done,
                                       const QString &workDirOverride)
@@ -7710,10 +8312,9 @@ void MainWindow::runGitNetworkCommand(const QStringList &args, int timeoutMs,
                 return;
             }
             gitNetworkTimedOut = true;
-            txtGitLog->append(QStringLiteral("<font color='red'>[Git] 远程通讯超时，正在中断…</font>"));
-            if (gitNetworkProcess->state() != QProcess::NotRunning) {
-                gitNetworkProcess->kill();
-            }
+            txtGitLog->append(QStringLiteral(
+                "<font color='red'>[Git] 远程通讯超时（超过一段时间没有进度），正在中断…</font>"));
+            stopGitNetworkProcess();
         });
     }
 
@@ -7721,6 +8322,11 @@ void MainWindow::runGitNetworkCommand(const QStringList &args, int timeoutMs,
     gitNetworkProcess->setWorkingDirectory(workDir);
     gitNetworkProcess->setProgram(PlatformPrefs::gitBinary());
     gitNetworkProcess->setArguments(args);
+    {
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
+        gitNetworkProcess->setProcessEnvironment(env);
+    }
 
     QString repoLabel;
     if (!workDirOverride.trimmed().isEmpty()) {
@@ -7738,6 +8344,30 @@ void MainWindow::runGitNetworkCommand(const QStringList &args, int timeoutMs,
         setGitNetworkBusy(true, QStringLiteral("正在 [%1] git %2 …")
                                     .arg(repoLabel, args.join(QLatin1Char(' '))));
     }
+
+    const auto appendLiveGitOutput = [this](const QByteArray &raw) {
+        if (raw.isEmpty())
+            return;
+        bumpGitNetworkIdleTimer();
+        if (!txtGitLog)
+            return;
+        QString text = PlatformPrefs::decodeProcessOutput(raw);
+        text.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+        while (text.endsWith(QLatin1Char('\n')))
+            text.chop(1);
+        if (text.isEmpty())
+            return;
+        txtGitLog->append(text);
+        txtGitLog->moveCursor(QTextCursor::End);
+    };
+    connect(gitNetworkProcess, &QProcess::readyReadStandardOutput, this, [this, appendLiveGitOutput]() {
+        if (gitNetworkProcess)
+            appendLiveGitOutput(gitNetworkProcess->readAllStandardOutput());
+    });
+    connect(gitNetworkProcess, &QProcess::readyReadStandardError, this, [this, appendLiveGitOutput]() {
+        if (gitNetworkProcess)
+            appendLiveGitOutput(gitNetworkProcess->readAllStandardError());
+    });
 
     connect(gitNetworkProcess,
             static_cast<void (QProcess::*)(int, QProcess::ExitStatus)>(&QProcess::finished),
@@ -8404,7 +9034,9 @@ void MainWindow::continueStartupRemoteCheck(const QStringList &repos, int index,
     const QString absPath = repos.at(index);
     gitNetworkSuppressRetry = true;
     runGitNetworkCommand(
-        QStringList() << QStringLiteral("fetch") << QStringLiteral("--prune"), 60000,
+        QStringList() << QStringLiteral("fetch") << QStringLiteral("--prune")
+                      << QStringLiteral("--progress"),
+        120000,
         [this, repos, index, failedPaths](bool ok) {
             QStringList nextFailed = failedPaths;
             if (!ok) {
@@ -8606,7 +9238,9 @@ void MainWindow::onGitRefreshBranchesClicked(bool fetchRemote) {
     if (workDir.isEmpty()) return;
 
     if (fetchRemote) {
-        runGitNetworkCommand(QStringList() << QStringLiteral("fetch") << QStringLiteral("--prune"), 60000,
+        runGitNetworkCommand(QStringList() << QStringLiteral("fetch") << QStringLiteral("--prune")
+                                           << QStringLiteral("--progress"),
+                             120000,
                              [this](bool) {
                                  refreshGitBranchesLocal();
                              });
@@ -8689,7 +9323,9 @@ void MainWindow::onGitDiffClicked() {
 }
 
 void MainWindow::onGitFetchClicked() {
-    runGitNetworkCommand(QStringList() << QStringLiteral("fetch") << QStringLiteral("--prune"), 60000,
+    runGitNetworkCommand(QStringList() << QStringLiteral("fetch") << QStringLiteral("--prune")
+                                       << QStringLiteral("--progress"),
+                         120000,
                          [this](bool ok) {
                              if (ok) {
                                  refreshGitBranchesLocal();

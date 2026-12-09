@@ -236,6 +236,10 @@ private slots:
 
     // Git Slots
     void onGitSelectDirClicked();
+    void onGitOpenDirClicked();
+    void onGitCloneClicked();
+    void fillEmptyGitRepoFromClone(const QString &workDir, const QString &cloneUrl,
+                                   bool shallow = true);
     void onGitRefreshBranchesClicked(bool fetchRemote = false);
     void onGitCancelNetworkClicked();
     void onGitAutoFetchToggled(bool checked);
@@ -526,6 +530,8 @@ private:
     // --- Git Widgets ---
     QComboBox *cmbGitDir;  // Changed from QLineEdit
     QPushButton *btnGitSelectDir;
+    QPushButton *btnGitOpenDir = nullptr;
+    QPushButton *btnGitClone = nullptr;
     QPushButton *btnGitRemoveHistory;
     QComboBox *cmbGitRepoMain = nullptr;
     QLineEdit *txtGitRepoAlias = nullptr;
@@ -799,6 +805,8 @@ private:
     void runGitNetworkCommand(const QStringList &args, int timeoutMs = 30000,
                               const std::function<void(bool ok)> &done = {},
                               const QString &workDirOverride = QString());
+    void bumpGitNetworkIdleTimer();
+    void stopGitNetworkProcess();
     void setGitNetworkBusy(bool busy, const QString &statusText = QString());
     void finishGitNetworkCommand(bool ok, const QString &stdoutText, const QString &stderrText);
     void offerGitNetworkRetry(const QString &reason);
