@@ -56,6 +56,7 @@
 #include <QUrl>
 #include <QMenu>
 #include <QAction>
+#include <QCursor>
 #include <QClipboard>
 #include <QGuiApplication>
 #include <QScreen>
@@ -83,6 +84,9 @@
 #include <QPainterPath>
 #include <QtMath>
 #include <QProgressBar>
+#include <QProgressDialog>
+#include <QEventLoop>
+#include <QThread>
 #include <QStyledItemDelegate>
 #include <QIcon>
 #include <QStatusBar>
@@ -1879,11 +1883,29 @@ void MainWindow::createWidgets()
     chkGitAutoPushAfterCommit->setToolTip(
         QStringLiteral("开启后，git commit 成功且有未推送提交时自动执行 git push（含按钮、AI 提交与控制台）。"));
     lblGitPendingStatus = new QLabel(QStringLiteral("Git: —"));
-    lblGitPendingStatus->setToolTip(QStringLiteral("点击可跳转到首个有未提交/未推送的仓库"));
+    lblGitPendingStatus->setToolTip(QStringLiteral("点击仓库名可跳转到对应仓库；悬停查看完整列表"));
+    lblGitPendingStatus->setTextFormat(Qt::RichText);
+    lblGitPendingStatus->setTextInteractionFlags(Qt::LinksAccessibleByMouse);
+    lblGitPendingStatus->setOpenExternalLinks(false);
     lblGitPendingStatus->setCursor(Qt::PointingHandCursor);
+    connect(lblGitPendingStatus, &QLabel::linkActivated, this, [this](const QString &link) {
+        if (link == QLatin1String("more")) {
+            showGitPendingOverflowMenu();
+            return;
+        }
+        if (link.startsWith(QLatin1String("repo:"))) {
+            bool ok = false;
+            const int idx = link.mid(5).toInt(&ok);
+            if (ok && idx >= 0 && idx < gitPendingPaths.size()) {
+                focusGitPendingRepo(gitPendingPaths.at(idx));
+            }
+        }
+    });
     lblGitPendingStatus->setMinimumWidth(180);
+    lblGitPendingStatus->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
     statusBar()->addPermanentWidget(lblGitPendingStatus);
     lblGitPendingStatus->installEventFilter(this);
+    statusBar()->installEventFilter(this); // 窗口宽度变化时重新排布待处理仓库列表
     gitPendingStatusTimer = new QTimer(this);
     gitPendingStatusTimer->setInterval(60 * 1000);
     gitPendingBlinkTimer = new QTimer(this);
@@ -1944,7 +1966,12 @@ void MainWindow::createWidgets()
         actCherryAbort->setToolTip(
             QStringLiteral("放弃进行中的 cherry-pick，回到拣选前的状态。"));
         moreMenu->addSeparator();
-        moreMenu->addAction(QStringLiteral("链接远程仓库"), this, &MainWindow::onGitRemoteAddClicked);
+        auto *actRemoteAdd = moreMenu->addAction(QStringLiteral("链接远程仓库"),
+                                                 this, &MainWindow::onGitRemoteAddClicked);
+        actRemoteAdd->setToolTip(
+            QStringLiteral("把当前本地工程接到空的 GitHub 仓库：必要时 git init、"
+                           "暂存审查后首次提交、分支改名为 main、添加 origin 并 push -u。"
+                           "不要只提交 README；创建远端仓库时不要勾 README/License。"));
         actGitRemoteProtocol = moreMenu->addAction(QStringLiteral("切换 SSH/HTTPS"),
                                                    this, &MainWindow::onGitRemoteProtocolClicked);
         actGitRemoteProtocol->setToolTip(
@@ -7596,16 +7623,19 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
     }
     if (watched == lblGitPendingStatus && event
         && event->type() == QEvent::MouseButtonRelease) {
-        const auto *me = static_cast<QMouseEvent *>(event);
-        if (me->button() == Qt::LeftButton) {
-            const QList<QPair<QString, QString>> items = collectGitPendingExitItems();
-            if (!items.isEmpty()) {
-                focusGitPendingRepo(items.first().first);
-            } else if (navWidget) {
+        // 有待处理仓库时由富文本链接逐仓响应点击；无待处理时点击进入 Git 页
+        if (gitPendingEntries.isEmpty()) {
+            const auto *me = static_cast<QMouseEvent *>(event);
+            if (me->button() == Qt::LeftButton && navWidget) {
                 constexpr int kGitPageIndex = 2;
                 navWidget->setCurrentRow(kGitPageIndex);
+                return true;
             }
-            return true;
+        }
+    }
+    if (watched == statusBar() && event && event->type() == QEvent::Resize) {
+        if (!gitPendingEntries.isEmpty()) {
+            applyGitPendingStatusLayout();
         }
     }
     if (watched == txtGitCmdInput && event && event->type() == QEvent::KeyPress) {
@@ -7942,6 +7972,10 @@ void MainWindow::applyGitPendingBlinkStyle()
         lblGitPendingStatus->setStyleSheet(
             QStringLiteral("color: #e03128; font-weight: 600;"));
     }
+    // 富文本链接颜色是内联样式，需要随闪烁状态重建
+    if (!gitPendingEntries.isEmpty()) {
+        applyGitPendingStatusLayout();
+    }
 }
 
 void MainWindow::maybeNotifyGitPendingTray(bool hasPending, const QString &body)
@@ -7978,6 +8012,95 @@ void MainWindow::maybeNotifyGitPendingTray(bool hasPending, const QString &body)
         8000);
 }
 
+void MainWindow::applyGitPendingStatusLayout()
+{
+    if (!lblGitPendingStatus) {
+        return;
+    }
+    const int n = gitPendingEntries.size();
+    if (n <= 0) {
+        gitPendingShownCount = 0;
+        return;
+    }
+
+    const QFontMetrics fm(lblGitPendingStatus->font());
+    int avail = 760;
+    if (QStatusBar *bar = statusBar()) {
+        avail = qMax(220, bar->width() - 56);
+    }
+    lblGitPendingStatus->setMaximumWidth(avail);
+
+    auto buildPlain = [this, n](int shownCount) {
+        QString text = QStringLiteral("Git: ")
+                       + gitPendingEntries.mid(0, shownCount).join(QStringLiteral(" ｜ "));
+        const int hidden = n - shownCount;
+        if (hidden > 0) {
+            text += QStringLiteral(" ｜ 另有 %1 仓").arg(hidden);
+        }
+        return text;
+    };
+
+    int fit = n;
+    while (fit > 0 && fm.horizontalAdvance(buildPlain(fit)) + 10 > avail) {
+        --fit;
+    }
+    gitPendingShownCount = fit;
+
+    // 链接颜色跟随闪烁样式
+    const QString linkColor = gitPendingBlinkOn ? QStringLiteral("#ffffff") : QStringLiteral("#e03128");
+
+    if (fit <= 0) {
+        lblGitPendingStatus->setText(
+            QStringLiteral("<a href=\"more\" style=\"color:%1; text-decoration:none;\">Git: %2 仓待处理</a>")
+                .arg(linkColor).arg(n));
+        return;
+    }
+
+    QString html = QStringLiteral("Git: ");
+    for (int i = 0; i < fit; ++i) {
+        if (i > 0) {
+            html += QStringLiteral("&nbsp;｜&nbsp;");
+        }
+        html += QStringLiteral("<a href=\"repo:%1\" style=\"color:%2; text-decoration:none;\">%3</a>")
+                    .arg(i)
+                    .arg(linkColor, gitPendingEntries.at(i).toHtmlEscaped());
+    }
+    const int hidden = n - fit;
+    if (hidden > 0) {
+        html += QStringLiteral("&nbsp;｜&nbsp;<a href=\"more\" style=\"color:%2; text-decoration:none;\">另有 %1 仓</a>")
+                    .arg(hidden)
+                    .arg(linkColor);
+    }
+    lblGitPendingStatus->setText(html);
+}
+
+void MainWindow::showGitPendingOverflowMenu()
+{
+    const int n = gitPendingEntries.size();
+    if (n <= 0) {
+        return;
+    }
+    QMenu menu(this);
+    menu.setStyleSheet(QStringLiteral(
+        "QMenu { background: #fffdf8; border: 1px solid #ded5c2; border-radius: 8px; padding: 4px; color: #3b3a36; }"
+        "QMenu::item { padding: 6px 18px 6px 12px; border-radius: 5px; }"
+        "QMenu::item:selected { background: #efe9db; }"));
+    const int from = qBound(0, gitPendingShownCount, n);
+    for (int i = from; i < n; ++i) {
+        const QString path = gitPendingPaths.value(i);
+        QAction *act = menu.addAction(gitPendingEntries.at(i));
+        connect(act, &QAction::triggered, this, [this, path]() {
+            if (!path.isEmpty()) {
+                focusGitPendingRepo(path);
+            }
+        });
+    }
+    if (menu.isEmpty()) {
+        return;
+    }
+    menu.exec(QCursor::pos());
+}
+
 void MainWindow::refreshGitPendingStatusBar()
 {
     if (!lblGitPendingStatus) {
@@ -7998,18 +8121,45 @@ void MainWindow::refreshGitPendingStatusBar()
     }
 
     const QList<QPair<QString, QString>> pending = collectGitPendingExitItems();
-    int otherPending = 0;
-    for (const auto &item : pending) {
-        if (QDir(item.first).absolutePath() != QDir(current).absolutePath()) {
-            ++otherPending;
-        }
-    }
 
+    // 状态栏逐仓显示：把 collect 返回的提示行压缩成“仓库名（未提交 · 未推送 N）”
+    gitPendingEntries.clear();
+    gitPendingPaths.clear();
     QStringList tipLines;
     tipLines.reserve(pending.size() + 1);
     tipLines << QStringLiteral("点击跳转到首个待处理仓库");
+    bool currentIncluded = false;
     for (const auto &item : pending) {
         tipLines << item.second;
+        if (!current.isEmpty()
+            && QDir(item.first).absolutePath() == QDir(current).absolutePath()) {
+            currentIncluded = true;
+        }
+        QString line = item.second;
+        if (line.startsWith(QStringLiteral("• "))) {
+            line = line.mid(2);
+        }
+        const int sep = line.indexOf(QStringLiteral("："));
+        const QString name = sep > 0 ? line.left(sep) : line;
+        QString states = sep > 0 ? line.mid(sep + 1) : QString();
+        states.replace(QStringLiteral("未提交改动"), QStringLiteral("未提交"));
+        states.replace(QStringLiteral(" 个提交"), QString());
+        states.replace(QStringLiteral("；"), QStringLiteral(" · "));
+        gitPendingEntries << (states.isEmpty() ? name : QStringLiteral("%1（%2）").arg(name, states));
+        gitPendingPaths << QDir(item.first).absolutePath();
+    }
+    // 当前仓库有未提交/未推送但不在记忆列表里时，也补进状态栏
+    if (!currentIncluded && !currentName.isEmpty() && (currentDirty || currentUnpushed > 0)) {
+        QStringList parts;
+        if (currentDirty) {
+            parts << QStringLiteral("未提交");
+        }
+        if (currentUnpushed > 0) {
+            parts << QStringLiteral("未推送 %1").arg(currentUnpushed);
+        }
+        gitPendingEntries.prepend(QStringLiteral("%1（%2）").arg(currentName, parts.join(QStringLiteral(" · "))));
+        gitPendingPaths.prepend(QDir(current).absolutePath());
+        tipLines << QStringLiteral("• %1：%2").arg(currentName, parts.join(QStringLiteral("；")));
     }
     lblGitPendingStatus->setToolTip(tipLines.join(QLatin1Char('\n')));
 
@@ -8022,45 +8172,23 @@ void MainWindow::refreshGitPendingStatusBar()
                                  : trayBodyLines.join(QLatin1Char('\n'));
     maybeNotifyGitPendingTray(!pending.isEmpty(), trayBody);
 
-    if (currentName.isEmpty()) {
-        if (pending.isEmpty()) {
+    if (gitPendingEntries.isEmpty()) {
+        gitPendingShownCount = 0;
+        lblGitPendingStatus->setMaximumWidth(QWIDGETSIZE_MAX);
+        if (currentName.isEmpty()) {
             lblGitPendingStatus->setText(QStringLiteral("Git: —"));
             setGitPendingAlertActive(false);
             lblGitPendingStatus->setStyleSheet(QStringLiteral("color: #6b7785;"));
         } else {
-            lblGitPendingStatus->setText(
-                QStringLiteral("Git: %1 仓待处理").arg(pending.size()));
-            setGitPendingAlertActive(true);
+            lblGitPendingStatus->setText(QStringLiteral("Git: %1 · 干净").arg(currentName));
+            setGitPendingAlertActive(false);
+            lblGitPendingStatus->setStyleSheet(QStringLiteral("color: #1e8449;"));
         }
         return;
     }
 
-    QStringList parts;
-    if (currentDirty) {
-        parts << QStringLiteral("未提交");
-    }
-    if (currentUnpushed > 0) {
-        parts << QStringLiteral("未推送 %1").arg(currentUnpushed);
-    }
-
-    QString text;
-    if (parts.isEmpty()) {
-        text = QStringLiteral("Git: %1 · 干净").arg(currentName);
-        if (otherPending > 0) {
-            text += QStringLiteral(" ｜ 另有 %1 仓").arg(otherPending);
-            setGitPendingAlertActive(true);
-        } else {
-            setGitPendingAlertActive(false);
-            lblGitPendingStatus->setStyleSheet(QStringLiteral("color: #1e8449;"));
-        }
-    } else {
-        text = QStringLiteral("Git: %1 · %2").arg(currentName, parts.join(QStringLiteral(" · ")));
-        if (otherPending > 0) {
-            text += QStringLiteral(" ｜ 另有 %1 仓").arg(otherPending);
-        }
-        setGitPendingAlertActive(true);
-    }
-    lblGitPendingStatus->setText(text);
+    setGitPendingAlertActive(true);
+    applyGitPendingStatusLayout();
 }
 
 void MainWindow::maybeAutoPushAfterCommit()
@@ -8440,7 +8568,24 @@ bool MainWindow::gitStageWithReview(const QString &workDir)
     }
 
     QString error;
-    const QVector<GitStageEntry> entries = GitStageGuard::collectPending(workDir, &error);
+    QVector<GitStageEntry> entries;
+    {
+        QProgressDialog progress(QStringLiteral("正在扫描待暂存文件…"), QString(), 0, 0, this);
+        progress.setWindowTitle(QStringLiteral("暂存审查"));
+        progress.setWindowModality(Qt::WindowModal);
+        progress.setMinimumDuration(400);
+        progress.setCancelButton(nullptr);
+        progress.setRange(0, 0);
+
+        QEventLoop loop;
+        QThread *thread = QThread::create([&entries, &error, workDir]() {
+            entries = GitStageGuard::collectPending(workDir, &error);
+        });
+        QObject::connect(thread, &QThread::finished, &loop, &QEventLoop::quit);
+        thread->start();
+        loop.exec();
+        thread->deleteLater();
+    }
     if (!error.isEmpty()) {
         txtGitLog->append(QStringLiteral("<font color='red'>[暂存审查] %1</font>").arg(error));
         return false;
@@ -8478,70 +8623,110 @@ bool MainWindow::gitStageWithReview(const QString &workDir)
         }
     }
 
-    if (dlg.uncacheBlockedRequested()) {
-        QSet<QString> toUncache;
-        for (const QString &p : dlg.blockedTrackedPaths())
-            toUncache.insert(p);
-        // After ignore rules update, also drop any other tracked paths that are now ignored.
-        for (const QString &p : GitStageGuard::trackedIgnoredPaths(workDir))
-            toUncache.insert(p);
-
-        if (!toUncache.isEmpty()) {
-            QStringList paths = toUncache.values();
-            paths.sort();
-            QStringList args;
-            args << QStringLiteral("rm") << QStringLiteral("-r") << QStringLiteral("--cached")
-                 << QStringLiteral("--");
-            args << paths;
-            if (!runGitCommand(args)) {
-                txtGitLog->append(QStringLiteral(
-                    "<font color='orange'>[暂存审查] git rm --cached 未完全成功，请检查日志。</font>"));
-            } else {
-                txtGitLog->append(QStringLiteral("<font color='green'>[暂存审查] 已取消跟踪 %1 个路径。</font>")
-                                      .arg(paths.size()));
-            }
-        } else {
-            txtGitLog->append(QStringLiteral(
-                "<font color='gray'>[暂存审查] 没有已跟踪且应忽略的路径需要取消跟踪"
-                "（未跟踪文件只需被 .gitignore 忽略即可）。</font>"));
-        }
-    }
-
     QStringList selected = dlg.selectedPaths();
     if (ignoreFileUpdated && !selected.contains(QStringLiteral(".gitignore")))
         selected.prepend(QStringLiteral(".gitignore"));
 
-    if (selected.isEmpty()) {
+    const bool doUncache = dlg.uncacheBlockedRequested();
+    const QStringList blockedTracked = dlg.blockedTrackedPaths();
+    if (selected.isEmpty() && !doUncache) {
         txtGitLog->append(QStringLiteral(
             "<font color='gray'>[暂存审查] 未选择暂存路径（可能仅更新了索引）。</font>"));
         return true;
     }
 
-    // 审查对话框已确认（含用户/AI 覆盖危险项）；用 -f 以便加入 .gitignore 匹配路径。
-    QStringList forceNoted;
-    for (const QString &path : selected) {
-        if (path == QStringLiteral(".gitignore"))
-            continue;
-        QString reason;
-        if (GitStageGuard::isBlockedPath(workDir, path, &reason)
-            || GitStageGuard::isExtensionLessDangerous(path, nullptr))
-            forceNoted << (reason.isEmpty() ? path : QStringLiteral("%1 (%2)").arg(path, reason));
-    }
-    if (!forceNoted.isEmpty()) {
-        txtGitLog->append(QStringLiteral(
-            "<font color='orange'>[暂存审查] 强制暂存危险/忽略路径：%1</font>")
-                              .arg(forceNoted.join(QLatin1String(", "))));
+    struct StageApplyResult {
+        bool ok = true;
+        QString error;
+        QStringList uncached;
+        QStringList forceNoted;
+        int added = 0;
+    } apply;
+    {
+        QProgressDialog progress(QStringLiteral("正在写入暂存区（git add）…"), QString(), 0, 0, this);
+        progress.setWindowTitle(QStringLiteral("暂存审查"));
+        progress.setWindowModality(Qt::WindowModal);
+        progress.setMinimumDuration(200);
+        progress.setCancelButton(nullptr);
+        progress.setRange(0, 0);
+
+        QEventLoop loop;
+        QThread *thread = QThread::create([workDir, selected, doUncache, blockedTracked, &apply]() {
+            if (doUncache) {
+                QSet<QString> toUncache;
+                for (const QString &p : blockedTracked)
+                    toUncache.insert(p);
+                for (const QString &p : GitStageGuard::trackedIgnoredPaths(workDir))
+                    toUncache.insert(p);
+                if (!toUncache.isEmpty()) {
+                    apply.uncached = toUncache.values();
+                    apply.uncached.sort();
+                    if (!GitStageGuard::removeCached(workDir, apply.uncached, &apply.error)) {
+                        apply.ok = false;
+                        return;
+                    }
+                }
+            }
+            if (selected.isEmpty())
+                return;
+
+            const QHash<QString, QString> ignored =
+                GitStageGuard::ignoredPathReasons(workDir, selected);
+            for (const QString &path : selected) {
+                if (path == QStringLiteral(".gitignore"))
+                    continue;
+                QString reason = ignored.value(path);
+                if (reason.isEmpty())
+                    GitStageGuard::isExtensionLessDangerous(path, &reason);
+                if (reason.isEmpty() && GitStageGuard::isLocalSandboxPath(path))
+                    reason = QStringLiteral("本地预览/沙箱目录");
+                if (!reason.isEmpty())
+                    apply.forceNoted << QStringLiteral("%1 (%2)").arg(path, reason);
+            }
+
+            if (!GitStageGuard::addForced(workDir, selected, &apply.error)) {
+                apply.ok = false;
+                return;
+            }
+            apply.added = selected.size();
+        });
+        QObject::connect(thread, &QThread::finished, &loop, &QEventLoop::quit);
+        thread->start();
+        loop.exec();
+        thread->deleteLater();
     }
 
-    QStringList args;
-    args << QStringLiteral("add") << QStringLiteral("-f") << QStringLiteral("--");
-    args << selected;
-    if (!runGitCommand(args)) {
-        txtGitLog->append(QStringLiteral("<font color='red'>[暂存审查] git add -f 失败。</font>"));
+    if (doUncache) {
+        if (apply.uncached.isEmpty()) {
+            txtGitLog->append(QStringLiteral(
+                "<font color='gray'>[暂存审查] 没有已跟踪且应忽略的路径需要取消跟踪"
+                "（未跟踪文件只需被 .gitignore 忽略即可）。</font>"));
+        } else if (apply.ok || apply.added > 0) {
+            txtGitLog->append(QStringLiteral("<font color='green'>[暂存审查] 已取消跟踪 %1 个路径。</font>")
+                                  .arg(apply.uncached.size()));
+        }
+    }
+    if (!apply.forceNoted.isEmpty()) {
+        QString listed = apply.forceNoted.mid(0, 20).join(QLatin1String(", "));
+        if (apply.forceNoted.size() > 20)
+            listed += QStringLiteral(" …等 %1 个").arg(apply.forceNoted.size());
+        txtGitLog->append(QStringLiteral(
+            "<font color='orange'>[暂存审查] 强制暂存危险/忽略路径：%1</font>").arg(listed));
+    }
+    if (!apply.ok) {
+        txtGitLog->append(QStringLiteral("<font color='red'>[暂存审查] %1</font>")
+                              .arg(apply.error.toHtmlEscaped().isEmpty()
+                                       ? QStringLiteral("git add / rm --cached 失败。")
+                                       : apply.error.toHtmlEscaped()));
         return false;
     }
-    txtGitLog->append(QStringLiteral("<font color='green'>[暂存审查] 已暂存 %1 个路径。</font>")
-                          .arg(selected.size()));
+    if (apply.added > 0) {
+        txtGitLog->append(QStringLiteral("<font color='green'>[暂存审查] 已暂存 %1 个路径。</font>")
+                              .arg(apply.added));
+    } else if (selected.isEmpty()) {
+        txtGitLog->append(QStringLiteral(
+            "<font color='gray'>[暂存审查] 未选择暂存路径（可能仅更新了索引）。</font>"));
+    }
     return true;
 }
 
@@ -10408,39 +10593,393 @@ void MainWindow::refreshAfterWorktreeApply()
     runGitCommand(QStringList() << QStringLiteral("status"));
 }
 
-void MainWindow::onGitRemoteAddClicked() {
-    QString workDir = cmbGitDir->currentText().trimmed();
+bool MainWindow::ensureGitRemoteConfigured(const QString &workDir, const QString &remoteName,
+                                           const QString &url, QString *usedNameOut)
+{
+    const QString name = remoteName.trimmed().isEmpty() ? QStringLiteral("origin")
+                                                        : remoteName.trimmed();
+    const QString absDir = QDir(workDir).absolutePath();
+    if (usedNameOut)
+        *usedNameOut = name;
+
+    QString remotesOut;
+    captureGitOutput(absDir,
+                     QStringList() << QStringLiteral("remote") << QStringLiteral("-v"),
+                     &remotesOut, nullptr, 8000);
+    const QStringList remoteLines = remotesOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    for (const QString &line : remoteLines) {
+        const QStringList parts = line.split(QRegularExpression(QStringLiteral(R"(\s+)")),
+                                             Qt::SkipEmptyParts);
+        if (parts.size() < 2)
+            continue;
+        if (sameGitRemoteRepo(parts.at(1), url)) {
+            if (usedNameOut)
+                *usedNameOut = parts.at(0);
+            txtGitLog->append(QStringLiteral("<font color='gray'>[Remote] 已存在远程「%1」指向同一仓库，复用。</font>")
+                                  .arg(parts.at(0).toHtmlEscaped()));
+            return true;
+        }
+    }
+
+    QString existingUrl;
+    QString getUrlErr;
+    const bool nameExists = captureGitOutput(
+                                absDir,
+                                QStringList() << QStringLiteral("remote") << QStringLiteral("get-url")
+                                              << name,
+                                &existingUrl, &getUrlErr, 8000)
+                            && !existingUrl.trimmed().isEmpty();
+    if (nameExists) {
+        existingUrl = existingUrl.trimmed();
+        if (sameGitRemoteRepo(existingUrl, url))
+            return true;
+        const auto reply = QMessageBox::question(
+            this, QStringLiteral("链接远程仓库"),
+            QStringLiteral("远程「%1」已指向：\n%2\n\n是否改成：\n%3")
+                .arg(name, existingUrl, url),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (reply != QMessageBox::Yes)
+            return false;
+        if (!runGitLoggedInDir(absDir,
+                               QStringList() << QStringLiteral("remote") << QStringLiteral("set-url")
+                                             << name << url)) {
+            return false;
+        }
+        txtGitLog->append(QStringLiteral("<font color='green'>[Remote] 已更新 %1 → %2</font>")
+                              .arg(name.toHtmlEscaped(), url.toHtmlEscaped()));
+        return true;
+    }
+
+    if (!runGitLoggedInDir(absDir,
+                           QStringList() << QStringLiteral("remote") << QStringLiteral("add") << name
+                                         << url)) {
+        return false;
+    }
+    txtGitLog->append(QStringLiteral("<font color='green'>[Remote] 已添加 %1 → %2</font>")
+                          .arg(name.toHtmlEscaped(), url.toHtmlEscaped()));
+    return true;
+}
+
+void MainWindow::onGitRemoteAddClicked()
+{
+    QString workDir = cmbGitDir ? cmbGitDir->currentText().trimmed() : QString();
     if (workDir.isEmpty()) {
-        QMessageBox::warning(this, "提示", "请先选择本地 Git 仓库目录（或打算初始化的目录）。");
+        QMessageBox::warning(this, QStringLiteral("链接远程仓库"),
+                             QStringLiteral("请先选择要上传的本地工程目录。"));
+        return;
+    }
+    if (!QDir(workDir).exists()) {
+        QMessageBox::warning(this, QStringLiteral("链接远程仓库"),
+                             QStringLiteral("目录不存在：\n%1").arg(QDir::toNativeSeparators(workDir)));
+        return;
+    }
+    if (gitNetworkBusy) {
+        QMessageBox::information(this, QStringLiteral("链接远程仓库"),
+                                 QStringLiteral("已有 git 远程通讯进行中，请先等待或点「取消通讯」。"));
         return;
     }
 
-    // 检查是否已经是 Git 仓库，如果不是，询问是否初始化
-    if (!QFile::exists(workDir + "/.git")) {
-        QMessageBox::StandardButton reply = QMessageBox::question(this, "初始化", 
-            "当前目录尚未初始化为 Git 仓库，是否执行 'git init'？",
-            QMessageBox::Yes | QMessageBox::No);
-        if (reply == QMessageBox::Yes) {
-            runGitCommand(QStringList() << "init");
-        } else {
+    const QString absDir = QDir(workDir).absolutePath();
+    const bool alreadyRepo = isGitRepository(absDir);
+    const bool hasHead = alreadyRepo && gitRevExists(absDir, QStringLiteral("HEAD"));
+    const QString currentBranch = hasHead ? gitCheckedOutBranch(absDir) : QString();
+    const QString folderName = QFileInfo(absDir).fileName();
+
+    QDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("链接远程仓库"));
+    dlg.resize(AppStyle::scaled(600), AppStyle::scaled(460));
+    auto *layout = new QVBoxLayout(&dlg);
+
+    auto *hint = new QLabel(
+        QStringLiteral("把<strong>本地已有工程</strong>推到空的 GitHub 仓库（不是只提交 README.md）。\n"
+                       "创建远端仓库时请不要勾 README / License，否则首次 push 会因无关历史被拒绝。"),
+        &dlg);
+    hint->setWordWrap(true);
+    hint->setTextFormat(Qt::RichText);
+    layout->addWidget(hint);
+
+    auto *form = new QFormLayout();
+    auto *lblPath = new QLabel(QDir::toNativeSeparators(absDir), &dlg);
+    lblPath->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    form->addRow(QStringLiteral("本地目录:"), lblPath);
+
+    auto *txtUrl = new QLineEdit(&dlg);
+    txtUrl->setPlaceholderText(
+        QStringLiteral("https://github.com/user/repo.git  或  git@github.com:user/repo.git  或  user/repo"));
+    txtUrl->setClearButtonEnabled(true);
+    form->addRow(QStringLiteral("仓库地址:"), txtUrl);
+
+    auto *cmbProtocol = new QComboBox(&dlg);
+    NoWheelFilter::install(cmbProtocol);
+    cmbProtocol->addItem(QStringLiteral("SSH（GitHub 私有仓库）"), true);
+    cmbProtocol->addItem(QStringLiteral("HTTPS"), false);
+    form->addRow(QStringLiteral("协议:"), cmbProtocol);
+
+    auto *lblResolved = new QLabel(QStringLiteral("将使用："), &dlg);
+    lblResolved->setWordWrap(true);
+    lblResolved->setStyleSheet(QStringLiteral("color: #555;"));
+    form->addRow(QString(), lblResolved);
+
+    auto *txtRemoteName = new QLineEdit(QStringLiteral("origin"), &dlg);
+    txtRemoteName->setPlaceholderText(QStringLiteral("origin"));
+    form->addRow(QStringLiteral("远程名:"), txtRemoteName);
+
+    auto *txtBranch = new QLineEdit(QStringLiteral("main"), &dlg);
+    form->addRow(QStringLiteral("默认分支:"), txtBranch);
+
+    auto *chkInit = new QCheckBox(QStringLiteral("git init，并把未诞生分支设为上面的默认分支"), &dlg);
+    chkInit->setChecked(!alreadyRepo);
+    chkInit->setEnabled(!alreadyRepo);
+    if (alreadyRepo)
+        chkInit->setText(QStringLiteral("已经是 Git 仓库，跳过 init"));
+
+    auto *chkFirstCommit = new QCheckBox(
+        QStringLiteral("暂存审查后首次提交（会打开审查对话框，不要只勾 README）"), &dlg);
+    chkFirstCommit->setChecked(!hasHead);
+    chkFirstCommit->setEnabled(!hasHead);
+    if (hasHead)
+        chkFirstCommit->setText(QStringLiteral("已有提交，跳过首次 commit"));
+
+    auto *txtCommitMsg = new QLineEdit(&dlg);
+    const QString existingMsg = txtGitCommitMsg ? txtGitCommitMsg->text().trimmed() : QString();
+    txtCommitMsg->setText(existingMsg.isEmpty()
+                              ? QStringLiteral("首次提交：%1").arg(folderName)
+                              : existingMsg);
+    txtCommitMsg->setEnabled(!hasHead);
+    form->addRow(QStringLiteral("首次说明:"), txtCommitMsg);
+
+    auto *chkRename = new QCheckBox(QStringLiteral("把当前分支改名为默认分支（git branch -M）"), &dlg);
+    const bool needsRename = hasHead && !currentBranch.isEmpty()
+                             && currentBranch != txtBranch->text().trimmed();
+    chkRename->setChecked(!hasHead || needsRename);
+    chkRename->setEnabled(hasHead && !currentBranch.isEmpty());
+    if (!hasHead)
+        chkRename->setText(QStringLiteral("首次提交会落在默认分支上（不必再改名）"));
+
+    auto *chkPush = new QCheckBox(QStringLiteral("完成后 git push -u（设置上游并推送）"), &dlg);
+    chkPush->setChecked(true);
+
+    form->addRow(QString(), chkInit);
+    form->addRow(QString(), chkFirstCommit);
+    form->addRow(QString(), chkRename);
+    form->addRow(QString(), chkPush);
+    layout->addLayout(form);
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("开始链接"));
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+
+    auto refreshResolved = [&]() {
+        GitCloneSource src;
+        QString parseError;
+        if (!parseGitCloneSource(txtUrl->text(), &src, &parseError)) {
+            lblResolved->setText(parseError.isEmpty()
+                                     ? QStringLiteral("将使用：（请填写仓库地址）")
+                                     : QStringLiteral("将使用：%1").arg(parseError));
+            return;
+        }
+        QString protoWarning;
+        const QString url = gitCloneUrlForProtocol(src, cmbProtocol->currentData().toBool(),
+                                                   &protoWarning);
+        QString text = QStringLiteral("将使用：%1").arg(url);
+        if (!protoWarning.isEmpty())
+            text += QStringLiteral("（%1）").arg(protoWarning);
+        lblResolved->setText(text);
+    };
+    connect(txtUrl, &QLineEdit::textChanged, &dlg, [&](const QString &) { refreshResolved(); });
+    connect(cmbProtocol, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg,
+            [&](int) { refreshResolved(); });
+    refreshResolved();
+
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+
+    GitCloneSource src;
+    QString parseError;
+    if (!parseGitCloneSource(txtUrl->text(), &src, &parseError)) {
+        QMessageBox::warning(this, QStringLiteral("链接远程仓库"), parseError);
+        return;
+    }
+    QString protoWarning;
+    const QString remoteUrl = gitCloneUrlForProtocol(src, cmbProtocol->currentData().toBool(),
+                                                     &protoWarning);
+    if (remoteUrl.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("链接远程仓库"),
+                             QStringLiteral("无法得到远程 URL。"));
+        return;
+    }
+    if (!protoWarning.isEmpty()) {
+        txtGitLog->append(QStringLiteral("<font color='orange'>[Remote] %1</font>")
+                              .arg(protoWarning.toHtmlEscaped()));
+    }
+
+    QString remoteName = txtRemoteName->text().trimmed();
+    if (remoteName.isEmpty())
+        remoteName = QStringLiteral("origin");
+    QString defaultBranch = txtBranch->text().trimmed();
+    if (defaultBranch.isEmpty())
+        defaultBranch = QStringLiteral("main");
+    const QString commitMsg = txtCommitMsg->text().trimmed();
+    const bool doInit = chkInit->isEnabled() && chkInit->isChecked();
+    const bool doFirstCommit = chkFirstCommit->isEnabled() && chkFirstCommit->isChecked();
+    const bool doRename = chkRename->isEnabled() && chkRename->isChecked();
+    const bool doPush = chkPush->isChecked();
+
+    txtGitLog->append(QStringLiteral("<font color='cyan'>[Remote] 开始把 %1 接到 %2 …</font>")
+                          .arg(QDir::toNativeSeparators(absDir).toHtmlEscaped(),
+                               remoteUrl.toHtmlEscaped()));
+
+    if (doInit) {
+        if (!runGitLoggedInDir(absDir,
+                               QStringList() << QStringLiteral("init") << QStringLiteral("-b")
+                                             << defaultBranch)
+            && !runGitLoggedInDir(absDir, QStringList() << QStringLiteral("init"))) {
+            QMessageBox::warning(this, QStringLiteral("链接远程仓库"),
+                                 QStringLiteral("git init 失败，已中止。"));
             return;
         }
     }
 
-    bool ok;
-    QString remoteUrl = QInputDialog::getText(this, "添加远程仓库",
-                                         "请输入远程仓库 URL (例如 git@github.com:user/repo.git):",
-                                         QLineEdit::Normal, "", &ok);
-    if (!ok || remoteUrl.trimmed().isEmpty()) return;
+    if (!isGitRepository(absDir)) {
+        QMessageBox::warning(this, QStringLiteral("链接远程仓库"),
+                             QStringLiteral("当前目录还不是 Git 仓库，无法继续。"));
+        return;
+    }
 
-    QString remoteName = cmbGitRemote->currentText().trimmed();
-    if (remoteName.isEmpty()) remoteName = "origin";
+    saveGitHistory(absDir);
 
-    // 执行 git remote add [name] [url]
-    runGitCommand(QStringList() << "remote" << "add" << remoteName << remoteUrl.trimmed());
-    
-    txtGitLog->append(QString("<font color='green'>[Remote] 已尝试链接远程仓库 '%1' 到 '%2'</font>")
-                      .arg(remoteName).arg(remoteUrl));
+    if (!gitRevExists(absDir, QStringLiteral("HEAD"))) {
+        runGitLoggedInDir(absDir,
+                          QStringList() << QStringLiteral("symbolic-ref") << QStringLiteral("HEAD")
+                                        << (QStringLiteral("refs/heads/") + defaultBranch));
+    }
+
+    if (doFirstCommit) {
+        if (commitMsg.isEmpty()) {
+            QMessageBox::warning(this, QStringLiteral("链接远程仓库"),
+                                 QStringLiteral("首次提交需要填写提交说明。"));
+            return;
+        }
+        if (gitHasUncommittedChanges(absDir)) {
+            txtGitLog->append(QStringLiteral(
+                "<font color='gray'>[Remote] 打开暂存审查：请勾选要上传的工程文件，不要只留 README。</font>"));
+            if (!gitStageWithReview(absDir)) {
+                txtGitLog->append(QStringLiteral(
+                    "<font color='orange'>[Remote] 已取消首次提交，远程尚未推送。可稍后继续。</font>"));
+                return;
+            }
+        }
+
+        QString stagedNames;
+        captureGitOutput(absDir,
+                         QStringList() << QStringLiteral("diff") << QStringLiteral("--cached")
+                                       << QStringLiteral("--name-only"),
+                         &stagedNames, nullptr, 15000);
+        if (stagedNames.trimmed().isEmpty() && !gitRevExists(absDir, QStringLiteral("HEAD"))) {
+            QMessageBox::warning(
+                this, QStringLiteral("链接远程仓库"),
+                QStringLiteral("暂存区是空的，无法首次提交。\n请重新链接并在审查里勾选工程源码，不要只提交 README。"));
+            return;
+        }
+
+        if (!stagedNames.trimmed().isEmpty()) {
+            QStringList blocked;
+            if (gitStagedHasBlockedPaths(absDir, &blocked)) {
+                const auto reply = QMessageBox::question(
+                    this, QStringLiteral("确认提交危险路径"),
+                    QStringLiteral("暂存区包含匹配忽略规则的路径：\n\n%1\n\n是否仍要作为首次提交？")
+                        .arg(blocked.join(QLatin1Char('\n'))),
+                    QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+                if (reply != QMessageBox::Yes) {
+                    txtGitLog->append(QStringLiteral(
+                        "<font color='orange'>[Remote] 因危险路径取消首次提交。</font>"));
+                    return;
+                }
+            }
+            if (!runGitLoggedInDir(absDir,
+                                   QStringList() << QStringLiteral("commit") << QStringLiteral("-m")
+                                                 << commitMsg)) {
+                QMessageBox::warning(this, QStringLiteral("链接远程仓库"),
+                                     QStringLiteral("首次 commit 失败，已中止推送。"));
+                return;
+            }
+            if (txtGitCommitMsg)
+                txtGitCommitMsg->clear();
+        }
+    }
+
+    if (!gitRevExists(absDir, QStringLiteral("HEAD"))) {
+        QMessageBox::warning(this, QStringLiteral("链接远程仓库"),
+                             QStringLiteral("仓库还没有任何提交，无法 push。请先提交工程文件。"));
+        return;
+    }
+
+    if (doRename) {
+        const QString branchNow = gitCheckedOutBranch(absDir);
+        if (!branchNow.isEmpty() && branchNow != defaultBranch) {
+            if (!runGitLoggedInDir(absDir,
+                                   QStringList() << QStringLiteral("branch") << QStringLiteral("-M")
+                                                 << defaultBranch)) {
+                txtGitLog->append(QStringLiteral(
+                    "<font color='orange'>[Remote] 改名为 %1 失败，将按当前分支推送。</font>")
+                                      .arg(defaultBranch.toHtmlEscaped()));
+            }
+        }
+    }
+
+    QString usedRemote = remoteName;
+    if (!ensureGitRemoteConfigured(absDir, remoteName, remoteUrl, &usedRemote)) {
+        QMessageBox::warning(this, QStringLiteral("链接远程仓库"),
+                             QStringLiteral("配置远程仓库失败，已中止推送。"));
+        return;
+    }
+    if (cmbGitRemote) {
+        if (cmbGitRemote->findText(usedRemote) < 0)
+            cmbGitRemote->addItem(usedRemote);
+        cmbGitRemote->setCurrentText(usedRemote);
+    }
+
+    refreshGitBranchesLocal();
+
+    const QString pushBranch = gitCheckedOutBranch(absDir);
+    if (pushBranch.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("链接远程仓库"),
+                             QStringLiteral("无法识别当前分支，远程已配好，请手动 push。"));
+        return;
+    }
+
+    if (!doPush) {
+        txtGitLog->append(QStringLiteral(
+            "<font color='green'>[Remote] 已链接 %1。未勾选推送，需要时点「git push」：git push -u %1 %2</font>")
+                              .arg(usedRemote.toHtmlEscaped(), pushBranch.toHtmlEscaped()));
+        return;
+    }
+
+    txtGitLog->append(QStringLiteral("<font color='cyan'>[Remote] git push -u %1 %2 …</font>")
+                          .arg(usedRemote.toHtmlEscaped(), pushBranch.toHtmlEscaped()));
+    gitNetworkSuppressRetry = true;
+    runGitNetworkCommand(
+        QStringList() << QStringLiteral("push") << QStringLiteral("-u") << usedRemote << pushBranch,
+        180000,
+        [this, usedRemote, pushBranch](bool ok) {
+            if (ok) {
+                txtGitLog->append(QStringLiteral(
+                    "<font color='green'>[Remote] 完成：已推送到 %1/%2，并设置上游。</font>")
+                                      .arg(usedRemote.toHtmlEscaped(), pushBranch.toHtmlEscaped()));
+                refreshGitBranchesLocal();
+                return;
+            }
+            QMessageBox::warning(
+                this, QStringLiteral("推送失败"),
+                QStringLiteral("远程已链接，但 push 失败。常见原因：\n"
+                               "1) GitHub 创建仓库时勾了 README/License，历史无关，不能直接 push；"
+                               "请用空仓库，或手动 pull --allow-unrelated-histories 后再 push。\n"
+                               "2) 本机 HTTPS 连不上 github.com，请改用 SSH。\n"
+                               "3) 没有权限，或 SSH 公钥还没加到 GitHub。\n\n"
+                               "详情见 Git 日志。"));
+        });
 }
 
 void MainWindow::onGitCommitClicked() {

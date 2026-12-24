@@ -108,3 +108,6 @@ docs/*.zip
 
 # Added by Assistant staging review
 *.xlsx
+
+# Added by Assistant staging review
+.agents/skills/qt-cpp-review/references/lint-scripts/qt_review_lint.py

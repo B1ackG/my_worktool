@@ -135,6 +135,215 @@ bool shouldSkipReferenceScan(const QString &relPath)
     return false;
 }
 
+QString runGitCapture(const QString &repoDir, const QStringList &args, int timeoutMs = 30000)
+{
+    QProcess process;
+    process.setWorkingDirectory(repoDir);
+    process.start(PlatformPrefs::gitBinary(), args);
+    if (!process.waitForStarted(5000))
+        return {};
+    if (!process.waitForFinished(timeoutMs)) {
+        process.kill();
+        process.waitForFinished(3000);
+        return {};
+    }
+    // git diff returns 1 when differences exist; treat >1 as failure.
+    if (process.exitCode() > 1)
+        return {};
+    return PlatformPrefs::decodeProcessOutput(process.readAllStandardOutput());
+}
+
+bool finishGitOk(QProcess &process, int timeoutMs, QString *error, const QString &what)
+{
+    if (!process.waitForStarted(5000)) {
+        if (error)
+            *error = QStringLiteral("无法启动 git（%1）").arg(what);
+        return false;
+    }
+    if (!process.waitForFinished(timeoutMs)) {
+        process.kill();
+        process.waitForFinished(3000);
+        if (error)
+            *error = QStringLiteral("%1 超时").arg(what);
+        return false;
+    }
+    if (process.exitCode() != 0) {
+        if (error) {
+            const QString err = PlatformPrefs::decodeProcessOutput(process.readAllStandardError()).trimmed();
+            *error = err.isEmpty() ? QStringLiteral("%1 失败").arg(what) : err;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool runGitPathspec(const QString &repoDir, const QStringList &args, const QStringList &paths,
+                    int timeoutMs, QString *error)
+{
+    QStringList normalized;
+    QByteArray stdinData;
+    normalized.reserve(paths.size());
+    for (const QString &raw : paths) {
+        const QString path = normalizeRepoPath(raw);
+        if (path.isEmpty())
+            continue;
+        normalized << path;
+        stdinData += path.toUtf8();
+        stdinData += '\0';
+    }
+    if (normalized.isEmpty())
+        return true;
+
+    QProcess process;
+    process.setWorkingDirectory(repoDir);
+    QStringList fullArgs = args;
+    fullArgs << QStringLiteral("--pathspec-from-file=-") << QStringLiteral("--pathspec-file-nul");
+    process.start(PlatformPrefs::gitBinary(), fullArgs);
+    if (process.waitForStarted(5000)) {
+        process.write(stdinData);
+        process.closeWriteChannel();
+        QString pathspecErr;
+        if (finishGitOk(process, timeoutMs, &pathspecErr, args.join(QLatin1Char(' '))))
+            return true;
+        const QString lower = pathspecErr.toLower();
+        if (!lower.contains(QLatin1String("unknown option"))
+            && !lower.contains(QLatin1String("pathspec-from-file"))
+            && process.exitCode() != 129) {
+            if (error)
+                *error = pathspecErr;
+            return false;
+        }
+    }
+
+    // Old Git / argv fallback: add in chunks so Windows CreateProcess does not hang.
+    constexpr int kChunk = 40;
+    for (int i = 0; i < normalized.size(); i += kChunk) {
+        QStringList chunkArgs = args;
+        chunkArgs << QStringLiteral("--");
+        const int n = qMin(kChunk, normalized.size() - i);
+        for (int j = 0; j < n; ++j)
+            chunkArgs << normalized.at(i + j);
+        QProcess chunk;
+        chunk.setWorkingDirectory(repoDir);
+        chunk.start(PlatformPrefs::gitBinary(), chunkArgs);
+        if (!finishGitOk(chunk, timeoutMs, error, args.join(QLatin1Char(' '))))
+            return false;
+    }
+    return true;
+}
+
+QString clipText(QString text, int maxChars)
+{
+    text.replace(QLatin1Char('\0'), QLatin1Char(' '));
+    if (maxChars <= 0 || text.size() <= maxChars)
+        return text;
+    return text.left(maxChars) + QStringLiteral("\n…(已截断)…");
+}
+
+QString bPathFromDiffHeader(QString line)
+{
+    line = line.trimmed();
+    const QString prefix = QStringLiteral("diff --git ");
+    if (line.startsWith(prefix))
+        line = line.mid(prefix.size());
+
+    QString b;
+    if (line.startsWith(QLatin1Char('"'))) {
+        const int endA = line.indexOf(QLatin1Char('"'), 1);
+        if (endA > 0) {
+            QString rest = line.mid(endA + 1).trimmed();
+            if (rest.startsWith(QLatin1Char('"'))) {
+                const int endB = rest.indexOf(QLatin1Char('"'), 1);
+                if (endB > 0)
+                    b = rest.mid(1, endB - 1);
+            } else {
+                b = rest;
+            }
+        }
+    } else {
+        const int quotedB = line.lastIndexOf(QStringLiteral(" \"b/"));
+        const int plainB = line.lastIndexOf(QStringLiteral(" b/"));
+        if (quotedB > plainB) {
+            b = line.mid(quotedB + 4);
+            if (b.endsWith(QLatin1Char('"')))
+                b.chop(1);
+        } else if (plainB >= 0) {
+            b = line.mid(plainB + 3);
+        }
+    }
+
+    if (b.startsWith(QLatin1String("a/")) || b.startsWith(QLatin1String("b/")))
+        b = b.mid(2);
+    return normalizeRepoPath(b);
+}
+
+QHash<QString, QString> splitUnifiedDiffByPath(const QString &diffText)
+{
+    QHash<QString, QString> map;
+    const QString marker = QStringLiteral("diff --git ");
+    int start = diffText.indexOf(marker);
+    while (start >= 0) {
+        const int next = diffText.indexOf(marker, start + marker.size());
+        const QString chunk = next < 0 ? diffText.mid(start) : diffText.mid(start, next - start);
+        const int nl = chunk.indexOf(QLatin1Char('\n'));
+        const QString header = nl < 0 ? chunk : chunk.left(nl);
+        const QString path = bPathFromDiffHeader(header);
+        if (!path.isEmpty()) {
+            QString existing = map.value(path);
+            if (!existing.isEmpty() && !existing.endsWith(QLatin1Char('\n')))
+                existing += QLatin1Char('\n');
+            existing += chunk;
+            while (existing.endsWith(QLatin1Char('\n')))
+                existing.chop(1);
+            map.insert(path, existing);
+        }
+        start = next;
+    }
+    return map;
+}
+
+bool looksBinaryUntracked(const QString &path, qint64 sizeBytes, const QByteArray &sample)
+{
+    if (sizeBytes >= kSuspiciousSizeBytes)
+        return true;
+    if (sample.contains('\0'))
+        return true;
+    static const QSet<QString> kBinExt = {
+        QStringLiteral("exe"), QStringLiteral("dll"), QStringLiteral("so"),
+        QStringLiteral("dylib"), QStringLiteral("o"), QStringLiteral("obj"),
+        QStringLiteral("a"), QStringLiteral("lib"), QStringLiteral("pdb"),
+        QStringLiteral("png"), QStringLiteral("jpg"), QStringLiteral("jpeg"),
+        QStringLiteral("gif"), QStringLiteral("bmp"), QStringLiteral("ico"),
+        QStringLiteral("webp"), QStringLiteral("pdf"), QStringLiteral("zip"),
+        QStringLiteral("7z"), QStringLiteral("rar"), QStringLiteral("gz"),
+        QStringLiteral("woff"), QStringLiteral("woff2"), QStringLiteral("ttf"),
+        QStringLiteral("otf"), QStringLiteral("mp3"), QStringLiteral("wav"),
+        QStringLiteral("mp4"), QStringLiteral("wasm"), QStringLiteral("bin"),
+        QStringLiteral("db"), QStringLiteral("sqlite"),
+    };
+    return kBinExt.contains(extensionLower(path));
+}
+
+QString untrackedPreview(const QString &repoDir, const GitStageEntry &entry, int maxChars)
+{
+    if (entry.sizeBytes >= kSuspiciousSizeBytes)
+        return QStringLiteral("(未跟踪，文件过大，省略内容)");
+
+    QFile file(QDir(repoDir).filePath(entry.path));
+    if (!file.open(QIODevice::ReadOnly))
+        return QStringLiteral("(未跟踪，无法读取)");
+
+    const QByteArray sample = file.read(qMax(64, maxChars));
+    file.close();
+    if (looksBinaryUntracked(entry.path, entry.sizeBytes, sample))
+        return QStringLiteral("(未跟踪，疑似二进制，省略内容)");
+
+    QString text = QString::fromUtf8(sample);
+    if (entry.sizeBytes > sample.size())
+        text = clipText(text, maxChars);
+    return QStringLiteral("未跟踪文件内容预览：\n") + text;
+}
+
 } // namespace
 
 QHash<QString, QString> GitStageGuard::ignoredPathReasons(const QString &repoDir,
@@ -568,6 +777,81 @@ QVector<GitStageEntry> GitStageGuard::collectPending(const QString &repoDir, QSt
     return entries;
 }
 
+QString GitStageGuard::collectDiffStat(const QString &repoDir)
+{
+    if (repoDir.trimmed().isEmpty())
+        return {};
+    return runGitCapture(repoDir,
+                         {QStringLiteral("diff"), QStringLiteral("HEAD"), QStringLiteral("--stat")},
+                         15000)
+        .trimmed();
+}
+
+QHash<QString, QString> GitStageGuard::collectPendingDiffs(const QString &repoDir,
+                                                           const QVector<GitStageEntry> &entries,
+                                                           int perFileMaxChars,
+                                                           int totalMaxChars)
+{
+    QHash<QString, QString> result;
+    if (repoDir.trimmed().isEmpty() || entries.isEmpty())
+        return result;
+
+    const QHash<QString, QString> unstaged =
+        splitUnifiedDiffByPath(runGitCapture(repoDir, {QStringLiteral("diff")}, 30000));
+    const QHash<QString, QString> staged =
+        splitUnifiedDiffByPath(runGitCapture(
+            repoDir, {QStringLiteral("diff"), QStringLiteral("--cached")}, 30000));
+
+    int used = 0;
+    bool omittedRest = false;
+    for (const GitStageEntry &entry : entries) {
+        const QString path = normalizeRepoPath(entry.path);
+        if (path.isEmpty())
+            continue;
+
+        if (omittedRest) {
+            result.insert(path, QStringLiteral("（已省略：总 diff 超限）"));
+            continue;
+        }
+
+        QString snippet;
+        const QString stagedDiff = staged.value(path);
+        const QString unstagedDiff = unstaged.value(path);
+        if (!stagedDiff.isEmpty()) {
+            snippet += QStringLiteral("===== STAGED =====\n");
+            snippet += stagedDiff;
+        }
+        if (!unstagedDiff.isEmpty()) {
+            if (!snippet.isEmpty())
+                snippet += QLatin1Char('\n');
+            snippet += unstagedDiff;
+        }
+        if (snippet.isEmpty() && entry.untracked) {
+            // First-commit of a Cube/HAL tree can be thousands of untracked files;
+            // reading each one on confirm/classify would freeze the UI.
+            if (entries.size() > 80)
+                snippet = QStringLiteral("(未跟踪，文件较多，已省略内容预览)");
+            else
+                snippet = untrackedPreview(repoDir, entry, perFileMaxChars);
+        }
+        if (snippet.isEmpty())
+            snippet = QStringLiteral("(无文本 diff，可能是换行/权限/二进制)");
+
+        snippet = clipText(snippet, perFileMaxChars);
+        if (totalMaxChars > 0 && used + snippet.size() > totalMaxChars) {
+            const int remain = totalMaxChars - used;
+            if (remain > 80)
+                snippet = clipText(snippet, remain);
+            else
+                snippet = QStringLiteral("（已省略：总 diff 超限）");
+            omittedRest = true;
+        }
+        used += snippet.size();
+        result.insert(path, snippet);
+    }
+    return result;
+}
+
 bool GitStageGuard::isSourceLikeExtension(const QString &extensionLower)
 {
     static const QSet<QString> kSource = {
@@ -582,6 +866,9 @@ bool GitStageGuard::isSourceLikeExtension(const QString &extensionLower)
         QStringLiteral("rb"),   QStringLiteral("swift"), QStringLiteral("m"),
         QStringLiteral("mm"),   QStringLiteral("s"),    QStringLiteral("asm"),
         QStringLiteral("ld"),   QStringLiteral("lds"),
+        QStringLiteral("vue"),  QStringLiteral("md"),   QStringLiteral("css"),
+        QStringLiteral("scss"), QStringLiteral("html"), QStringLiteral("json"),
+        QStringLiteral("yml"),  QStringLiteral("yaml"), QStringLiteral("toml"),
     };
     return kSource.contains(extensionLower);
 }
@@ -699,6 +986,31 @@ QStringList GitStageGuard::trackedIgnoredPaths(const QString &repoDir)
     QStringList keys = ignored.keys();
     keys.sort();
     return keys;
+}
+
+bool GitStageGuard::addForced(const QString &repoDir, const QStringList &paths, QString *error)
+{
+    if (repoDir.trimmed().isEmpty()) {
+        if (error)
+            *error = QStringLiteral("仓库目录为空");
+        return false;
+    }
+    return runGitPathspec(repoDir,
+                          {QStringLiteral("add"), QStringLiteral("-f")},
+                          paths, 120000, error);
+}
+
+bool GitStageGuard::removeCached(const QString &repoDir, const QStringList &paths, QString *error)
+{
+    if (repoDir.trimmed().isEmpty()) {
+        if (error)
+            *error = QStringLiteral("仓库目录为空");
+        return false;
+    }
+    return runGitPathspec(repoDir,
+                          {QStringLiteral("rm"), QStringLiteral("-r"), QStringLiteral("--cached"),
+                           QStringLiteral("-f")},
+                          paths, 120000, error);
 }
 
 bool GitStageGuard::appendIgnorePatterns(const QString &repoDir, const QStringList &patterns,

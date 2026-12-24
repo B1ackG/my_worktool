@@ -1,4 +1,5 @@
 #include "lifeassistantwidget.h"
+#include "todoboard.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QGroupBox>
@@ -35,6 +36,10 @@
 #include <QShowEvent>
 #include <QHideEvent>
 #include <QSignalBlocker>
+#include <QGridLayout>
+#include <QFileDialog>
+#include <QTextStream>
+#include <QScrollBar>
 #include <algorithm>
 
 #include <QDateTime>
@@ -44,14 +49,13 @@
 #endif
 
 LifeAssistantWidget::LifeAssistantWidget(QWidget *parent)
-    : QWidget(parent), isPicking(false), isBlockingState(false), isCurrentDayWorkday(true)
+    : QWidget(parent), isPicking(false), isCurrentDayWorkday(true)
 {
 
     // 初始化悬浮窗
     captureWin = new CaptureWindow();
     connect(captureWin, &CaptureWindow::procConfirmed, this, &LifeAssistantWidget::onProcessCaptured);
     connect(captureWin, &CaptureWindow::watchProcConfirmed, this, &LifeAssistantWidget::onWatchProcessCaptured);
-    useTimer.start();
 
     networkManager = new QNetworkAccessManager(this);
     connect(networkManager, &QNetworkAccessManager::finished, this, &LifeAssistantWidget::onHolidayDataReceived);
@@ -71,8 +75,10 @@ LifeAssistantWidget::LifeAssistantWidget(QWidget *parent)
     
     QListWidgetItem *itemWork = new QListWidgetItem("💼 工作助手");
     QListWidgetItem *itemTool = new QListWidgetItem("💻 电脑合理使用");
+    QListWidgetItem *itemTodo = new QListWidgetItem("📝 待办便签");
     sidebarList->addItem(itemWork);
     sidebarList->addItem(itemTool);
+    sidebarList->addItem(itemTodo);
     mainLayout->addWidget(sidebarList);
 
     // 2. 堆叠窗口
@@ -277,7 +283,15 @@ LifeAssistantWidget::LifeAssistantWidget(QWidget *parent)
     QVBoxLayout *toolPageLayout = new QVBoxLayout(toolPage);
     stackedWidget->addWidget(toolPage);
 
-    // 监控预览 & 捕获
+    usageTracker = new UsageTracker(this);
+    usageTracker->load();
+    restOverlay = new RestOverlay(); // 独立顶层窗口，不设父对象以免被主窗口裁剪
+    toast = new ReminderToast();
+    connect(restOverlay, &RestOverlay::postponeRequested, this, &LifeAssistantWidget::onRestPostpone);
+    connect(restOverlay, &RestOverlay::restFinished, this, &LifeAssistantWidget::onRestFinished);
+    connect(toast, &ReminderToast::finished, this, &LifeAssistantWidget::onToastFinished);
+
+    // 顶部：实时状态 & 捕获
     QGroupBox *topGroup = new QGroupBox("实时状态与程序捕获");
     QVBoxLayout *topV = new QVBoxLayout(topGroup);
     QHBoxLayout *topH = new QHBoxLayout();
@@ -289,9 +303,51 @@ LifeAssistantWidget::LifeAssistantWidget(QWidget *parent)
     topH->addWidget(processNameLabel, 1);
     topH->addWidget(pickBtn, 1);
     topV->addLayout(topH);
+    usageSummaryLabel = new QLabel("连续使用 0分 · 今日屏幕 0分 · 状态：活跃");
+    usageSummaryLabel->setStyleSheet("color: #3a3a3c; font-weight: 600;");
+    topV->addWidget(usageSummaryLabel);
+    toolPageLayout->addWidget(topGroup);
 
+    featureTabs = new QTabWidget();
+    toolPageLayout->addWidget(featureTabs, 1);
+
+    // ===== 标签页 1：屏蔽与管控 =====
+    QWidget *guardTab = new QWidget();
+    QVBoxLayout *guardLayout = new QVBoxLayout(guardTab);
+    guardLayout->setContentsMargins(4, 8, 4, 4);
+    QTabWidget *guardTabs = new QTabWidget();
+
+    // 子页 1-1：屏蔽规则
+    QWidget *ruleTab = new QWidget();
+    QVBoxLayout *ruleV = new QVBoxLayout(ruleTab);
+    QLabel *ruleHint = new QLabel("右键列表可新增 / 编辑 / 删除规则；顶部「捕获当前程序」会把程序同步到所有规则组。");
+    ruleHint->setStyleSheet("color: #6e6e73;");
+    ruleV->addWidget(ruleHint);
+    ruleListWidget = new QListWidget();
+    ruleV->addWidget(ruleListWidget, 1);
+    guardTabs->addTab(ruleTab, "🛡 屏蔽规则");
+    ruleListWidget->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(ruleListWidget, &QListWidget::customContextMenuRequested, this, &LifeAssistantWidget::showRuleContextMenu);
+
+    // 子页 1-2：定时关机与离开关机
+    QWidget *shutdownTab = new QWidget();
+    QVBoxLayout *shutdownV = new QVBoxLayout(shutdownTab);
+
+    QGroupBox *taskGroup = new QGroupBox("🕒 定时关机任务（右键表格新增 / 编辑 / 删除）");
+    QVBoxLayout *taskV = new QVBoxLayout(taskGroup);
+    taskTable = new QTableWidget(0, 4);
+    taskTable->setHorizontalHeaderLabels({"启用", "时间", "类型", "删除"});
+    taskTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    taskTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    taskV->addWidget(taskTable);
+    shutdownV->addWidget(taskGroup, 1);
+    taskTable->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(taskTable, &QTableWidget::customContextMenuRequested, this, &LifeAssistantWidget::showTaskContextMenu);
+
+    QGroupBox *idleGroup = new QGroupBox("🌙 窗口离开前台则关机");
+    QVBoxLayout *idleV = new QVBoxLayout(idleGroup);
     QHBoxLayout *idleH = new QHBoxLayout();
-    idleEnableCheck = new QCheckBox("窗口离开前台则关机");
+    idleEnableCheck = new QCheckBox("启用");
     idleStartEdit = new QTimeEdit(QTime(23, 0));
     idleStartEdit->setDisplayFormat("HH:mm");
     idleProcEdit = new QLineEdit();
@@ -306,69 +362,237 @@ LifeAssistantWidget::LifeAssistantWidget(QWidget *parent)
     idleH->addWidget(idleProcEdit, 1);
     idleH->addWidget(new QLabel("倒计时"));
     idleH->addWidget(idleDelaySpin);
-    topV->addLayout(idleH);
+    idleV->addLayout(idleH);
     idleStatusLabel = new QLabel("未启用");
-    topV->addWidget(idleStatusLabel);
-    toolPageLayout->addWidget(topGroup);
+    idleV->addWidget(idleStatusLabel);
+    shutdownV->addWidget(idleGroup);
+    guardTabs->addTab(shutdownTab, "🕒 定时与离开关机");
 
-    QSplitter *mainSplitter = new QSplitter(Qt::Horizontal);
-    QTabWidget *mainTabs = new QTabWidget();
+    // 子页 1-3：时长限额与夜间管控
+    QWidget *limitTab = new QWidget();
+    QVBoxLayout *limitV = new QVBoxLayout(limitTab);
 
-    // 标签页 1：屏蔽规则管理
-    QWidget *ruleTab = new QWidget();
-    QVBoxLayout *ruleV = new QVBoxLayout(ruleTab);
-    ruleListWidget = new QListWidget();
-    ruleV->addWidget(ruleListWidget);
-    mainTabs->addTab(ruleTab, "🛡 屏蔽规则");
-    ruleListWidget->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(ruleListWidget, &QListWidget::customContextMenuRequested, this, &LifeAssistantWidget::showRuleContextMenu);
+    QGroupBox *dailyGroup = new QGroupBox("⏰ 每日屏幕总时长上限");
+    QHBoxLayout *dailyH = new QHBoxLayout(dailyGroup);
+    dailyLimitCheck = new QCheckBox("启用上限");
+    dailyLimitSpin = new QSpinBox();
+    dailyLimitSpin->setRange(30, 1440);
+    dailyLimitSpin->setValue(480);
+    dailyLimitSpin->setSuffix(" 分钟/天");
+    QLabel *dailyHint = new QLabel("达到上限后弹出全屏遮罩，只能休息或有限次推迟 5 分钟");
+    dailyHint->setStyleSheet("color: #6e6e73;");
+    dailyH->addWidget(dailyLimitCheck);
+    dailyH->addWidget(dailyLimitSpin);
+    dailyH->addWidget(dailyHint, 1);
+    limitV->addWidget(dailyGroup);
 
-    // 标签页 2：定时任务
-    QWidget *taskTabWrapper = new QWidget();
-    QVBoxLayout *taskV = new QVBoxLayout(taskTabWrapper);
-    taskTable = new QTableWidget(0, 4);
-    taskTable->setHorizontalHeaderLabels({"启用", "时间", "类型", "删除"});
-    taskTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
-    taskV->addWidget(taskTable);
-    mainTabs->addTab(taskTabWrapper, "🕒 定时任务");
-    taskTable->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(taskTable, &QTableWidget::customContextMenuRequested, this, &LifeAssistantWidget::showTaskContextMenu);
+    QGroupBox *nightGroup = new QGroupBox("🌙 夜间休息时段");
+    QHBoxLayout *nightH = new QHBoxLayout(nightGroup);
+    nightCheck = new QCheckBox("启用夜间管控");
+    nightStartEdit = new QTimeEdit(QTime(22, 30));
+    nightStartEdit->setDisplayFormat("HH:mm");
+    nightEndEdit = new QTimeEdit(QTime(6, 30));
+    nightEndEdit->setDisplayFormat("HH:mm");
+    QLabel *nightHint = new QLabel("时段内（支持跨零点）弹出全屏遮罩，阻止继续使用电脑");
+    nightHint->setStyleSheet("color: #6e6e73;");
+    nightH->addWidget(nightCheck);
+    nightH->addWidget(new QLabel("从"));
+    nightH->addWidget(nightStartEdit);
+    nightH->addWidget(new QLabel("到"));
+    nightH->addWidget(nightEndEdit);
+    nightH->addWidget(nightHint, 1);
+    limitV->addWidget(nightGroup);
 
-    mainSplitter->addWidget(mainTabs);
+    QGroupBox *appLimitGroup = new QGroupBox("📱 单应用每日限额（达到上限后自动最小化 / 关闭）");
+    QVBoxLayout *appLimitV = new QVBoxLayout(appLimitGroup);
+    appLimitTable = new QTableWidget(0, 4);
+    appLimitTable->setHorizontalHeaderLabels({"程序关键字（如 chrome、steam.exe）", "每日上限(分钟)", "启用", "操作"});
+    appLimitTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    appLimitTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    appLimitTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    appLimitTable->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    appLimitTable->verticalHeader()->setVisible(false);
+    appLimitTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    appLimitTable->setMinimumHeight(110);
+    appLimitV->addWidget(appLimitTable, 1);
+    QHBoxLayout *appLimitBtns = new QHBoxLayout();
+    QPushButton *addAppLimitBtn = new QPushButton("➕ 添加应用限额");
+    QPushButton *delAppLimitBtn = new QPushButton("➖ 删除选中");
+    appLimitBtns->addWidget(addAppLimitBtn);
+    appLimitBtns->addWidget(delAppLimitBtn);
+    appLimitBtns->addStretch(1);
+    appLimitV->addLayout(appLimitBtns);
+    limitV->addWidget(appLimitGroup, 1);
 
-    // 右侧：日历
+    QGroupBox *policyGroup = new QGroupBox("⚙ 管控策略");
+    QHBoxLayout *policyH = new QHBoxLayout(policyGroup);
+    limitPostponeSpin = new QSpinBox();
+    limitPostponeSpin->setRange(0, 10);
+    limitPostponeSpin->setValue(3);
+    limitPostponeSpin->setSuffix(" 次");
+    QLabel *policyHint = new QLabel("每次推迟 5 分钟；次数用完后遮罩无法关闭，直到时段结束或次日零点");
+    policyHint->setStyleSheet("color: #6e6e73;");
+    policyH->addWidget(new QLabel("每项管控每天最多可推迟"));
+    policyH->addWidget(limitPostponeSpin);
+    policyH->addWidget(policyHint, 1);
+    limitV->addWidget(policyGroup);
+
+    guardTabs->addTab(limitTab, "⏰ 时长与夜间管控");
+
+    QSplitter *guardSplitter = new QSplitter(Qt::Horizontal);
+    guardSplitter->addWidget(guardTabs);
     QGroupBox *calGroup = new QGroupBox("节假日助手");
     QVBoxLayout *calV = new QVBoxLayout(calGroup);
     calendar = new QCalendarWidget();
     calendar->setGridVisible(true);
     calV->addWidget(calendar);
-    mainSplitter->addWidget(calGroup);
-    mainSplitter->setStretchFactor(0, 3);
-    toolPageLayout->addWidget(mainSplitter);
+    guardSplitter->addWidget(calGroup);
+    guardSplitter->setStretchFactor(0, 3);
+    guardSplitter->setStretchFactor(1, 2);
+    guardLayout->addWidget(guardSplitter, 1);
+
+    featureTabs->addTab(guardTab, "🛡 屏蔽与管控");
+
+    // ===== 标签页 2：使用统计 =====
+    statsTabPage = new QWidget();
+    QVBoxLayout *statsV = new QVBoxLayout(statsTabPage);
+
+    QSplitter *statsSplit = new QSplitter(Qt::Horizontal);
+    QGroupBox *todayGroup = new QGroupBox("📅 今日概览");
+    QVBoxLayout *todayV = new QVBoxLayout(todayGroup);
+    todayTotalLabel = new QLabel("今日屏幕时长：0分");
+    todayTotalLabel->setTextFormat(Qt::RichText);
+    todayContinuousLabel = new QLabel("连续使用：0分");
+    todayContinuousLabel->setStyleSheet("color: #3a3a3c;");
+    todayV->addWidget(todayTotalLabel);
+    todayV->addWidget(todayContinuousLabel);
+    appStatTable = new QTableWidget(0, 3);
+    appStatTable->setHorizontalHeaderLabels({"程序", "使用时长", "占比"});
+    appStatTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    appStatTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    appStatTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    appStatTable->verticalHeader()->setVisible(false);
+    appStatTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    appStatTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+    appStatTable->setAlternatingRowColors(true);
+    todayV->addWidget(appStatTable, 1);
+    statsSplit->addWidget(todayGroup);
+
+    QWidget *chartHost = new QWidget();
+    QVBoxLayout *chartV = new QVBoxLayout(chartHost);
+    chartV->setContentsMargins(0, 0, 0, 0);
+    weekChart = new UsageBarChart();
+    weekChart->setTitle("近 7 天每日使用");
+    hourChart = new UsageBarChart();
+    hourChart->setTitle("今日分时使用");
+    chartV->addWidget(weekChart, 1);
+    chartV->addWidget(hourChart, 1);
+    statsSplit->addWidget(chartHost);
+    statsSplit->setStretchFactor(0, 2);
+    statsSplit->setStretchFactor(1, 3);
+    statsV->addWidget(statsSplit, 1);
+
+    QHBoxLayout *statsBtns = new QHBoxLayout();
+    QPushButton *statsRefreshBtn = new QPushButton("🔄 刷新统计");
+    QPushButton *statsExportBtn = new QPushButton("📤 导出近7天 CSV");
+    QPushButton *clearTodayBtn = new QPushButton("🧹 清空今日统计");
+    statsBtns->addWidget(statsRefreshBtn);
+    statsBtns->addWidget(statsExportBtn);
+    statsBtns->addWidget(clearTodayBtn);
+    statsBtns->addStretch(1);
+    statsV->addLayout(statsBtns);
+
+    featureTabs->addTab(statsTabPage, "📊 使用统计");
+
+    // ===== 标签页 3：健康提醒 =====
+    QWidget *healthTab = new QWidget();
+    QVBoxLayout *healthV = new QVBoxLayout(healthTab);
+
+    QGroupBox *fatigueGroup = new QGroupBox("😴 疲劳提醒（全屏强制休息）");
+    QVBoxLayout *fatigueV = new QVBoxLayout(fatigueGroup);
+    QHBoxLayout *fH = new QHBoxLayout();
+    fatigueCheck = new QCheckBox("开启疲劳提醒");
+    workSpin = new QSpinBox(); workSpin->setRange(1, 120); workSpin->setValue(40); workSpin->setSuffix(" 分钟专注");
+    restSpin = new QSpinBox(); restSpin->setRange(1, 60); restSpin->setValue(10); restSpin->setSuffix(" 分钟休息");
+    fH->addWidget(fatigueCheck);
+    fH->addWidget(workSpin);
+    fH->addWidget(restSpin);
+    fH->addStretch(1);
+    fatigueV->addLayout(fH);
+    QHBoxLayout *fH2 = new QHBoxLayout();
+    restOverlayCheck = new QCheckBox("休息时显示全屏遮罩");
+    restOverlayCheck->setChecked(true);
+    restLockCheck = new QCheckBox("休息时锁定屏幕");
+    restPostponeSpin = new QSpinBox(); restPostponeSpin->setRange(0, 5); restPostponeSpin->setValue(2); restPostponeSpin->setSuffix(" 次");
+    fH2->addWidget(restOverlayCheck);
+    fH2->addWidget(restLockCheck);
+    fH2->addWidget(new QLabel("每轮可推迟 5 分钟"));
+    fH2->addWidget(restPostponeSpin);
+    fH2->addStretch(1);
+    fatigueV->addLayout(fH2);
+    QLabel *fatigueHint = new QLabel("连续使用达到专注时长后进入全屏休息，倒计时结束才能继续使用；关闭「全屏遮罩」则改为轻提示并重新计时。");
+    fatigueHint->setWordWrap(true);
+    fatigueHint->setStyleSheet("color: #6e6e73;");
+    fatigueV->addWidget(fatigueHint);
+    healthV->addWidget(fatigueGroup);
+
+    QGroupBox *lightGroup = new QGroupBox("👀 护眼与健康提醒（右上角轻提示，不打断操作）");
+    QGridLayout *lightGrid = new QGridLayout(lightGroup);
+    eyeCheck = new QCheckBox("20-20-20 护眼提醒");
+    eyeIntervalSpin = new QSpinBox(); eyeIntervalSpin->setRange(5, 120); eyeIntervalSpin->setValue(20); eyeIntervalSpin->setSuffix(" 分钟一次");
+    eyeDurationSpin = new QSpinBox(); eyeDurationSpin->setRange(5, 120); eyeDurationSpin->setValue(20); eyeDurationSpin->setSuffix(" 秒远眺");
+    stretchCheck = new QCheckBox("久坐拉伸提醒");
+    stretchIntervalSpin = new QSpinBox(); stretchIntervalSpin->setRange(15, 180); stretchIntervalSpin->setValue(45); stretchIntervalSpin->setSuffix(" 分钟一次");
+    waterCheck = new QCheckBox("喝水提醒");
+    waterIntervalSpin = new QSpinBox(); waterIntervalSpin->setRange(15, 240); waterIntervalSpin->setValue(60); waterIntervalSpin->setSuffix(" 分钟一次");
+    lightGrid->addWidget(eyeCheck, 0, 0);
+    lightGrid->addWidget(eyeIntervalSpin, 0, 1);
+    lightGrid->addWidget(eyeDurationSpin, 0, 2);
+    lightGrid->addWidget(stretchCheck, 1, 0);
+    lightGrid->addWidget(stretchIntervalSpin, 1, 1);
+    lightGrid->addWidget(waterCheck, 2, 0);
+    lightGrid->addWidget(waterIntervalSpin, 2, 1);
+    lightGrid->setColumnStretch(3, 1);
+    healthV->addWidget(lightGroup);
+
+    QGroupBox *idleJudgeGroup = new QGroupBox("🚶 离开判定");
+    QHBoxLayout *judgeH = new QHBoxLayout(idleJudgeGroup);
+    idleThresholdSpin = new QSpinBox();
+    idleThresholdSpin->setRange(1, 30);
+    idleThresholdSpin->setValue(1);
+    idleThresholdSpin->setSuffix(" 分钟");
+    QLabel *judgeHint = new QLabel("无键盘鼠标操作超过该时长视为离开：不计入使用时长，连续使用计时清零，健康提醒暂停。");
+    judgeHint->setWordWrap(true);
+    judgeHint->setStyleSheet("color: #6e6e73;");
+    judgeH->addWidget(new QLabel("超过"));
+    judgeH->addWidget(idleThresholdSpin);
+    judgeH->addWidget(judgeHint, 1);
+    healthV->addWidget(idleJudgeGroup);
+    healthV->addStretch(1);
+
+    featureTabs->addTab(healthTab, "🧘 健康提醒");
 
     // 底部控制
     QHBoxLayout *bottom = new QHBoxLayout();
-    QVBoxLayout *finalV = new QVBoxLayout();
     workDayLabel = new QLabel("节假日状态同步中...");
     QPushButton *saveBtn = new QPushButton("✅ 保存所有设置并生效");
-    saveBtn->setFixedHeight(50);
+    saveBtn->setFixedHeight(42);
+    saveBtn->setMinimumWidth(240);
     saveBtn->setStyleSheet("background-color: #007aff; color: white; border: 1px solid #007aff; border-radius: 8px; font-weight: 600;");
-
-    QHBoxLayout *fH = new QHBoxLayout();
-    fatigueCheck = new QCheckBox("开启疲劳提醒");
-    workSpin = new QSpinBox(); workSpin->setRange(1, 120); workSpin->setValue(40); workSpin->setSuffix("分专注");
-    restSpin = new QSpinBox(); restSpin->setRange(1, 60); restSpin->setValue(10); restSpin->setSuffix("分休息");
-    fH->addWidget(fatigueCheck); fH->addWidget(workSpin); fH->addWidget(restSpin);
-
-    finalV->addLayout(fH);
-    finalV->addWidget(workDayLabel);
-    finalV->addWidget(saveBtn);
-    bottom->addLayout(finalV);
+    bottom->addWidget(workDayLabel, 1);
+    bottom->addWidget(saveBtn);
     toolPageLayout->addLayout(bottom);
 
-    // 定时器初始化（焦点检测仅在页面可见时运行，避免后台每秒阻塞 UI）
+    // --- 页面 3: 待办便签（仿 PaperTodo 的桌面胶囊待办） ---
+    todoBoard = new TodoBoard(this);
+    todoPage = new TodoPageWidget(todoBoard);
+    stackedWidget->addWidget(todoPage);
+
+    // 定时器初始化
+    // 焦点检测常驻运行：即使切到其他页面或最小化到托盘，屏蔽规则、疲劳提醒与使用统计依然生效
     focusTimer = new QTimer(this);
     connect(focusTimer, &QTimer::timeout, this, &LifeAssistantWidget::updateFocusWindow);
+    focusTimer->start(1000);
 
     focusTimeoutTimer = new QTimer(this);
     focusTimeoutTimer->setSingleShot(true);
@@ -384,6 +608,7 @@ LifeAssistantWidget::LifeAssistantWidget(QWidget *parent)
     checkTimer = new QTimer(this);
     connect(checkTimer, &QTimer::timeout, this, &LifeAssistantWidget::checkTasks);
     connect(checkTimer, &QTimer::timeout, this, &LifeAssistantWidget::checkIdleShutdown);
+    connect(checkTimer, &QTimer::timeout, this, &LifeAssistantWidget::onSecondTick);
     checkTimer->start(1000);
 
     // 信号绑定
@@ -391,8 +616,19 @@ LifeAssistantWidget::LifeAssistantWidget(QWidget *parent)
     connect(saveBtn, &QPushButton::clicked, this, &LifeAssistantWidget::saveSettings);
     connect(fatigueCheck, &QCheckBox::toggled, this, &LifeAssistantWidget::toggleFatigue);
     connect(idleEnableCheck, &QCheckBox::toggled, this, &LifeAssistantWidget::onIdleShutdownToggled);
+    connect(addAppLimitBtn, &QPushButton::clicked, this, [this]() { addAppLimitRow(); });
+    connect(delAppLimitBtn, &QPushButton::clicked, this, [this]() {
+        const int row = appLimitTable->currentRow();
+        if (row >= 0)
+            appLimitTable->removeRow(row);
+    });
+    connect(statsRefreshBtn, &QPushButton::clicked, this, &LifeAssistantWidget::refreshStatsUi);
+    connect(statsExportBtn, &QPushButton::clicked, this, &LifeAssistantWidget::exportStatsCsv);
+    connect(clearTodayBtn, &QPushButton::clicked, this, &LifeAssistantWidget::clearTodayStats);
+    connect(featureTabs, &QTabWidget::currentChanged, this, [this](int) { refreshStatsUi(); });
 
     loadSettings();
+    refreshStatsUi();
     checkWorkDay();
 }
 
@@ -400,29 +636,18 @@ void LifeAssistantWidget::onSidebarChanged(int index) {
     stackedWidget->setCurrentIndex(index);
 }
 
-void LifeAssistantWidget::showEvent(QShowEvent *event)
-{
-    QWidget::showEvent(event);
-    if (focusTimer && !focusTimer->isActive()) {
-        focusTimer->start(1000);
-    }
-}
-
-void LifeAssistantWidget::hideEvent(QHideEvent *event)
-{
-    if (focusTimer) {
-        focusTimer->stop();
-    }
-    if (focusTimeoutTimer) {
-        focusTimeoutTimer->stop();
-    }
-    if (focusProcess && focusProcess->state() != QProcess::NotRunning) {
-        focusProcess->kill();
-    }
-    QWidget::hideEvent(event);
-}
-
 LifeAssistantWidget::~LifeAssistantWidget() {
+    if (usageTracker)
+        usageTracker->save();
+    if (restOverlay) {
+        restOverlay->stop();
+        delete restOverlay;
+        restOverlay = nullptr;
+    }
+    if (toast) {
+        delete toast;
+        toast = nullptr;
+    }
     delete captureWin;
 }
 
@@ -441,8 +666,16 @@ bool LifeAssistantWidget::isSelfProcess(const QString &proc) const
 
 void LifeAssistantWidget::toggleFatigue(bool enabled) {
     if (enabled) {
-        useTimer.start();
-        isBlockingState = false;
+        continuousSeconds = 0;
+        fatigueResting = false;
+        return;
+    }
+    if (fatigueResting) {
+        fatigueResting = false;
+        if (overlayPurpose == OverlayFatigueRest && restOverlay) {
+            restOverlay->stop();
+            overlayPurpose = OverlayNone;
+        }
     }
 }
 
@@ -651,6 +884,43 @@ void LifeAssistantWidget::saveSettings() {
     s.setValue("idle_proc", idleProcEdit ? idleProcEdit->text().trimmed() : QString());
     s.setValue("idle_delay", idleDelaySpin ? idleDelaySpin->value() : 60);
 
+    // 疲劳提醒策略与离开判定
+    s.setValue("f_overlay", restOverlayCheck->isChecked());
+    s.setValue("f_lock", restLockCheck->isChecked());
+    s.setValue("f_postpone", restPostponeSpin->value());
+    s.setValue("idle_threshold", idleThresholdSpin->value());
+
+    // 护眼与健康提醒
+    s.setValue("eye_en", eyeCheck->isChecked());
+    s.setValue("eye_int", eyeIntervalSpin->value());
+    s.setValue("eye_dur", eyeDurationSpin->value());
+    s.setValue("stretch_en", stretchCheck->isChecked());
+    s.setValue("stretch_int", stretchIntervalSpin->value());
+    s.setValue("water_en", waterCheck->isChecked());
+    s.setValue("water_int", waterIntervalSpin->value());
+
+    // 时长限额与夜间管控
+    s.setValue("limit_daily_en", dailyLimitCheck->isChecked());
+    s.setValue("limit_daily_min", dailyLimitSpin->value());
+    s.setValue("night_en", nightCheck->isChecked());
+    s.setValue("night_start", nightStartEdit->time().toString("HH:mm"));
+    s.setValue("night_end", nightEndEdit->time().toString("HH:mm"));
+    s.setValue("limit_postpone", limitPostponeSpin->value());
+
+    QJsonArray alArr;
+    const QList<AppLimit> limits = collectAppLimits();
+    for (const AppLimit &al : limits) {
+        QJsonObject o;
+        o["p"] = al.proc;
+        o["m"] = al.minutes;
+        o["e"] = al.enabled;
+        alArr.append(o);
+    }
+    s.setValue("app_limits_v1", QJsonDocument(alArr).toJson());
+
+    if (usageTracker)
+        usageTracker->save();
+
     QMessageBox::information(this, "结果", "配置已保存！");
 }
 
@@ -733,6 +1003,40 @@ void LifeAssistantWidget::loadSettings() {
         qobject_cast<QTimeEdit *>(taskTable->cellWidget(r, 1))->setTime(QTime::fromString(o["t"].toString(), "HH:mm"));
         qobject_cast<QComboBox *>(taskTable->cellWidget(r, 2))->setCurrentIndex(o["y"].toInt());
     }
+
+    // 疲劳提醒策略与离开判定
+    restOverlayCheck->setChecked(s.value("f_overlay", true).toBool());
+    restLockCheck->setChecked(s.value("f_lock", false).toBool());
+    restPostponeSpin->setValue(s.value("f_postpone", 2).toInt());
+    idleThresholdSpin->setValue(s.value("idle_threshold", 1).toInt());
+
+    // 护眼与健康提醒
+    eyeCheck->setChecked(s.value("eye_en", false).toBool());
+    eyeIntervalSpin->setValue(s.value("eye_int", 20).toInt());
+    eyeDurationSpin->setValue(s.value("eye_dur", 20).toInt());
+    stretchCheck->setChecked(s.value("stretch_en", false).toBool());
+    stretchIntervalSpin->setValue(s.value("stretch_int", 45).toInt());
+    waterCheck->setChecked(s.value("water_en", false).toBool());
+    waterIntervalSpin->setValue(s.value("water_int", 60).toInt());
+
+    // 时长限额与夜间管控
+    dailyLimitCheck->setChecked(s.value("limit_daily_en", false).toBool());
+    dailyLimitSpin->setValue(s.value("limit_daily_min", 480).toInt());
+    nightCheck->setChecked(s.value("night_en", false).toBool());
+    const QTime ns = QTime::fromString(s.value("night_start", "22:30").toString(), "HH:mm");
+    nightStartEdit->setTime(ns.isValid() ? ns : QTime(22, 30));
+    const QTime ne = QTime::fromString(s.value("night_end", "06:30").toString(), "HH:mm");
+    nightEndEdit->setTime(ne.isValid() ? ne : QTime(6, 30));
+    limitPostponeSpin->setValue(s.value("limit_postpone", 3).toInt());
+
+    appLimitTable->setRowCount(0);
+    const QJsonArray alArr = QJsonDocument::fromJson(s.value("app_limits_v1").toByteArray()).array();
+    for (const auto &v : alArr) {
+        const QJsonObject o = v.toObject();
+        addAppLimitRow(o["p"].toString(), o["m"].toInt(60), o["e"].toBool(true));
+    }
+    limitDay = QDate(); // 下次计时重新初始化当日管控计数
+
     checkIdleShutdown();
 }
 
@@ -741,33 +1045,38 @@ bool LifeAssistantWidget::isBrowser(const QString &p) {
     return s.contains("chrome") || s.contains("firefox") || s.contains("edge") || s.contains("brave");
 }
 
-void LifeAssistantWidget::executeBlockAction(const QString &title, const QString &proc) {
-    if (isSelfProcess(proc)) return;
+void LifeAssistantWidget::closeForegroundApp(const QString &proc) {
+    if (isBrowser(proc)) {
+#ifdef Q_OS_WIN
+        keybd_event(VK_CONTROL, 0, 0, 0);
+        keybd_event('W', 0, 0, 0);
+        keybd_event('W', 0, KEYEVENTF_KEYUP, 0);
+        keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0);
+#else
+        QProcess::execute("xdotool", QStringList() << "key" << "ctrl+w");
+#endif
+    } else {
+#ifdef Q_OS_WIN
+        HWND h = GetForegroundWindow();
+        if (h) PostMessage(h, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+#else
+        QProcess::execute("pkill", QStringList() << "-f" << proc);
+#endif
+    }
+}
+
+bool LifeAssistantWidget::executeBlockAction(const QString &title, const QString &proc) {
+    if (isSelfProcess(proc)) return false;
 
     for (const auto &rule : rules) {
         if (!rule.enabled) continue;
 
         if (checkSingleRule(rule, title, proc)) {
-            if (isBrowser(proc)) {
-#ifdef Q_OS_WIN
-                keybd_event(VK_CONTROL, 0, 0, 0);
-                keybd_event('W', 0, 0, 0);
-                keybd_event('W', 0, KEYEVENTF_KEYUP, 0);
-                keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0);
-#else
-                QProcess::execute("xdotool", QStringList() << "key" << "ctrl+w");
-#endif
-            } else {
-#ifdef Q_OS_WIN
-                HWND h = GetForegroundWindow();
-                if (h) PostMessage(h, WM_SYSCOMMAND, SC_MINIMIZE, 0);
-#else
-                QProcess::execute("pkill", QStringList() << "-f" << proc);
-#endif
-            }
-            return;
+            closeForegroundApp(proc);
+            return true;
         }
     }
+    return false;
 }
 
 bool LifeAssistantWidget::checkSingleRule(const ShieldRule &rule, const QString &title, const QString &proc) {
@@ -822,9 +1131,7 @@ void LifeAssistantWidget::startPickWindow() {
 
 void LifeAssistantWidget::updateFocusWindow()
 {
-    if (!isVisible()) {
-        return;
-    }
+    // 不再依赖页面可见性：切到其他页面或最小化到托盘时依然持续监控
 #ifdef Q_OS_WIN
     applyFocusSnapshot(getActiveWindowTitle(), getActiveWindowProcessName());
 #else
@@ -888,34 +1195,33 @@ void LifeAssistantWidget::applyFocusSnapshot(const QString &title, const QString
         processNameLabel->setText(QStringLiteral("进程: ") + proc);
     }
 
-    if (fatigueCheck->isChecked()) {
-        qint64 elapsed = useTimer.elapsed() / 1000 / 60;
-        if (!isBlockingState) {
-            if (elapsed >= workSpin->value()) {
-                isBlockingState = true;
-                useTimer.restart();
-                QMessageBox::warning(this, "疲劳提醒",
-                    QString("您已连续工作 %1 分钟，请强制休息 %2 分钟！")
-                        .arg(workSpin->value()).arg(restSpin->value()));
-            }
-        } else {
-            if (elapsed >= restSpin->value()) {
-                isBlockingState = false;
-                useTimer.restart();
-                QMessageBox::information(this, "休息结束", "休息时间到，可以继续工作了。");
-            }
-        }
+    const bool idle = getIdleSeconds() >= idleThresholdSeconds();
+    lastIdleState = idle;
+    const bool overlayUp = restOverlay && restOverlay->isActive();
+
+    if (!idle && !overlayUp) {
+        QString p = proc.trimmed();
+        if (p.isEmpty())
+            p = QStringLiteral("未知程序");
+        usageTracker->addSecond(p, QDate::currentDate());
+        ++continuousSeconds;
+        ++eyeSeconds;
+        ++stretchSeconds;
+        ++waterSeconds;
+    } else if (idle) {
+        // 离开电脑超过判定时间视为自然休息：连续使用计时清零
+        continuousSeconds = 0;
     }
 
-    if (!isPicking) {
-        if (fatigueCheck->isChecked()) {
-            if (!isBlockingState)
-                return;
-            executeBlockAction(title, proc);
-        } else {
-            executeBlockAction(title, proc);
-        }
-    }
+    if (isPicking)
+        return;
+
+    if (overlayUp)
+        return; // 全屏遮罩已阻断操作，不再叠加屏蔽规则
+
+    if (executeBlockAction(title, proc))
+        return;
+    enforceAppLimits(proc);
 }
 
 void LifeAssistantWidget::addTask() {
@@ -934,8 +1240,13 @@ void LifeAssistantWidget::addTask() {
     cb->addItems({"每天", "工作日", "休息日"});
     taskTable->setCellWidget(r, 2, cb);
     QPushButton *d = new QPushButton("删除");
-    connect(d, &QPushButton::clicked, this, [this]() {
-        taskTable->removeRow(taskTable->currentRow());
+    connect(d, &QPushButton::clicked, this, [this, d]() {
+        for (int row = 0; row < taskTable->rowCount(); ++row) {
+            if (taskTable->cellWidget(row, 3) == d) {
+                taskTable->removeRow(row);
+                break;
+            }
+        }
     });
     taskTable->setCellWidget(r, 3, d);
 }
@@ -1146,4 +1457,529 @@ QString LifeAssistantWidget::getActiveWindowProcessName() const {
     p.waitForFinished();
     return QString::fromUtf8(p.readAllStandardOutput()).trimmed();
 #endif
+}
+
+// ===================== 电脑合理使用：新增逻辑 =====================
+
+int LifeAssistantWidget::getIdleSeconds() const
+{
+#ifdef Q_OS_WIN
+    LASTINPUTINFO lii;
+    lii.cbSize = sizeof(LASTINPUTINFO);
+    if (GetLastInputInfo(&lii)) {
+        const DWORD now = GetTickCount();
+        return static_cast<int>((now - lii.dwTime) / 1000);
+    }
+    return 0;
+#else
+    return 0;
+#endif
+}
+
+int LifeAssistantWidget::idleThresholdSeconds() const
+{
+    return (idleThresholdSpin ? idleThresholdSpin->value() : 1) * 60;
+}
+
+void LifeAssistantWidget::lockWorkStation()
+{
+#ifdef Q_OS_WIN
+    LockWorkStation();
+#endif
+}
+
+void LifeAssistantWidget::onSecondTick()
+{
+    // 1) 疲劳提醒：连续使用达到专注时长后进入全屏休息
+    const bool fatigueOn = fatigueCheck && fatigueCheck->isChecked();
+    if (!fatigueOn) {
+        if (fatigueResting) {
+            fatigueResting = false;
+            if (overlayPurpose == OverlayFatigueRest && restOverlay) {
+                restOverlay->stop();
+                overlayPurpose = OverlayNone;
+            }
+        }
+    } else if (!fatigueResting && restOverlay && !restOverlay->isActive()) {
+        if (continuousSeconds >= workSpin->value() * 60)
+            startFatigueRest();
+    }
+
+    // 2) 时长限额与夜间管控
+    updateLimits();
+
+    // 3) 护眼 / 拉伸 / 喝水轻提醒
+    updateHealthReminders();
+
+    // 4) 顶部摘要与统计页刷新
+    const bool resting = restOverlay && restOverlay->isActive();
+    const QString state = resting ? QStringLiteral("休息中")
+                                  : (lastIdleState ? QStringLiteral("离开中") : QStringLiteral("活跃"));
+    if (usageSummaryLabel) {
+        usageSummaryLabel->setText(QStringLiteral("连续使用 %1 · 今日屏幕 %2 · 状态：%3")
+                                       .arg(UsageTracker::prettyDuration(continuousSeconds),
+                                            UsageTracker::prettyDuration(usageTracker->todayTotalSeconds()),
+                                            state));
+    }
+    if (todayTotalLabel && featureTabs && featureTabs->currentWidget() == statsTabPage) {
+        ++statsTickCounter;
+        todayTotalLabel->setText(QStringLiteral("今日屏幕时长：<b style='font-size:20px;color:#007aff;'>%1</b>")
+                                     .arg(UsageTracker::prettyDuration(usageTracker->todayTotalSeconds())));
+        todayContinuousLabel->setText(QStringLiteral("连续使用：%1 · 状态：%2")
+                                          .arg(UsageTracker::prettyDuration(continuousSeconds), state));
+        if (statsTickCounter % 5 == 0)
+            refreshStatsUi();
+    }
+}
+
+void LifeAssistantWidget::startFatigueRest()
+{
+    if (!restOverlay)
+        return;
+
+    // 未开启全屏遮罩：轻提醒模式，仅提示并重新计时
+    if (restOverlayCheck && !restOverlayCheck->isChecked()) {
+        continuousSeconds = 0;
+        showToast(QStringLiteral("😴"), QStringLiteral("该休息一下了"),
+                  QStringLiteral("您已连续使用 %1 分钟，记得起身活动、远眺放松。").arg(workSpin->value()), 10);
+        return;
+    }
+
+    fatigueResting = true;
+    overlayPurpose = OverlayFatigueRest;
+    fatiguePostponeLeft = restPostponeSpin ? restPostponeSpin->value() : 2;
+
+    const int restSec = restSpin->value() * 60;
+    restOverlay->startRest(QStringLiteral("😴"), QStringLiteral("该休息一下了"),
+        QStringLiteral("您已连续使用电脑 %1 分钟，请离开屏幕休息 %2 分钟，让眼睛和颈椎放松一下。")
+            .arg(workSpin->value()).arg(restSpin->value()),
+        restSec, fatiguePostponeLeft, QStringLiteral("推迟 5 分钟"));
+
+    if (restLockCheck && restLockCheck->isChecked())
+        lockWorkStation();
+}
+
+void LifeAssistantWidget::onRestPostpone()
+{
+    if (!restOverlay)
+        return;
+
+    const int snoozeMin = 5;
+    if (overlayPurpose == OverlayFatigueRest) {
+        if (fatiguePostponeLeft <= 0)
+            return;
+        --fatiguePostponeLeft;
+        fatigueResting = false;
+        restOverlay->stop();
+        overlayPurpose = OverlayNone;
+        // 5 分钟后再次提醒：把连续使用计时推进到距阈值 5 分钟处
+        continuousSeconds = qMax(0, workSpin->value() * 60 - snoozeMin * 60);
+        return;
+    }
+
+    if (overlayPurpose == OverlayNightBlock) {
+        if (nightPostponeLeft <= 0)
+            return;
+        --nightPostponeLeft;
+        nightSnoozeUntil = QDateTime::currentDateTime().addSecs(snoozeMin * 60);
+        restOverlay->stop();
+        overlayPurpose = OverlayNone;
+        return;
+    }
+
+    if (overlayPurpose == OverlayDailyBlock) {
+        if (dailyLimitPostponeLeft <= 0)
+            return;
+        --dailyLimitPostponeLeft;
+        dailyLimitSnoozeUntil = QDateTime::currentDateTime().addSecs(snoozeMin * 60);
+        restOverlay->stop();
+        overlayPurpose = OverlayNone;
+    }
+}
+
+void LifeAssistantWidget::onRestFinished()
+{
+    if (overlayPurpose == OverlayFatigueRest) {
+        fatigueResting = false;
+        continuousSeconds = 0;
+    }
+    overlayPurpose = OverlayNone;
+}
+
+void LifeAssistantWidget::resetDayCountersIfNeeded()
+{
+    const QDate today = QDate::currentDate();
+    if (limitDay == today)
+        return;
+    limitDay = today;
+    const int maxPostpone = limitPostponeSpin ? limitPostponeSpin->value() : 3;
+    dailyLimitPostponeLeft = maxPostpone;
+    nightPostponeLeft = maxPostpone;
+    dailyLimitSnoozeUntil = QDateTime();
+    nightSnoozeUntil = QDateTime();
+    appLimitToastAt.clear();
+}
+
+void LifeAssistantWidget::updateLimits()
+{
+    if (!restOverlay)
+        return;
+    resetDayCountersIfNeeded();
+
+    if (fatigueResting)
+        return; // 正在强制休息，不叠加管控遮罩
+
+    bool inNight = false;
+    if (nightCheck && nightCheck->isChecked()) {
+        const QTime s = nightStartEdit->time();
+        const QTime e = nightEndEdit->time();
+        const QTime now = QTime::currentTime();
+        if (s != e)
+            inNight = (s < e) ? (now >= s && now < e) : (now >= s || now < e);
+    }
+
+    const int dailyLimitMin = (dailyLimitCheck && dailyLimitCheck->isChecked()) ? dailyLimitSpin->value() : 0;
+    const int totalSec = usageTracker->todayTotalSeconds();
+    const bool dailyExceeded = dailyLimitMin > 0 && totalSec >= dailyLimitMin * 60;
+    const QDateTime nowDt = QDateTime::currentDateTime();
+
+    QString want;
+    if (inNight && nowDt >= nightSnoozeUntil)
+        want = QStringLiteral("night");
+    else if (dailyExceeded && nowDt >= dailyLimitSnoozeUntil)
+        want = QStringLiteral("daily");
+
+    const OverlayPurpose wantPurpose = (want == QLatin1String("night")) ? OverlayNightBlock
+                                     : (want == QLatin1String("daily")) ? OverlayDailyBlock
+                                                                        : OverlayNone;
+
+    // 当前遮罩是疲劳休息，不叠加
+    if (restOverlay->isActive() && overlayPurpose == OverlayFatigueRest)
+        return;
+
+    if (wantPurpose == OverlayNone) {
+        if (overlayPurpose == OverlayNightBlock || overlayPurpose == OverlayDailyBlock) {
+            restOverlay->stop();
+            overlayPurpose = OverlayNone;
+        }
+        return;
+    }
+
+    if (overlayPurpose == wantPurpose && restOverlay->isActive()) {
+        if (wantPurpose == OverlayNightBlock) {
+            restOverlay->setBlockSubMessage(QStringLiteral("推迟次数剩余 %1 次；若推迟，5 分钟后会再次提醒。").arg(nightPostponeLeft));
+        } else {
+            restOverlay->setBlockSubMessage(QStringLiteral("今日已使用 %1，上限 %2 分钟；推迟次数剩余 %3 次。")
+                                                .arg(UsageTracker::prettyDuration(totalSec))
+                                                .arg(dailyLimitMin)
+                                                .arg(dailyLimitPostponeLeft));
+        }
+        return;
+    }
+
+    // 原因切换（如夜间时段结束但总时长仍超限）：先关掉旧遮罩
+    if (restOverlay->isActive()) {
+        if (overlayPurpose == OverlayNightBlock || overlayPurpose == OverlayDailyBlock) {
+            restOverlay->stop();
+            overlayPurpose = OverlayNone;
+        } else {
+            return;
+        }
+    }
+
+    // 用户离开电脑时不主动弹遮罩（避免无人值守时遮挡屏幕），回到电脑前再弹出
+    if (lastIdleState)
+        return;
+
+    if (wantPurpose == OverlayNightBlock) {
+        overlayPurpose = OverlayNightBlock;
+        restOverlay->startBlock(QStringLiteral("🌙"), QStringLiteral("夜间休息时段"),
+            QStringLiteral("现在是夜间休息时段（%1 - %2），请放下电脑，好好休息。")
+                .arg(nightStartEdit->time().toString("HH:mm"), nightEndEdit->time().toString("HH:mm")),
+            QStringLiteral("推迟次数剩余 %1 次；若推迟，5 分钟后会再次提醒。").arg(nightPostponeLeft),
+            nightPostponeLeft, QStringLiteral("推迟 5 分钟"));
+    } else {
+        overlayPurpose = OverlayDailyBlock;
+        restOverlay->startBlock(QStringLiteral("⏰"), QStringLiteral("今日屏幕使用已达上限"),
+            QStringLiteral("今日已使用 %1，达到上限 %2 分钟。请关闭电脑，让眼睛和身体休息一下。")
+                .arg(UsageTracker::prettyDuration(totalSec)).arg(dailyLimitMin),
+            QStringLiteral("推迟次数剩余 %1 次；若推迟，5 分钟后会再次提醒。").arg(dailyLimitPostponeLeft),
+            dailyLimitPostponeLeft, QStringLiteral("推迟 5 分钟"));
+    }
+}
+
+void LifeAssistantWidget::updateHealthReminders()
+{
+    if (!restOverlay)
+        return;
+    const bool active = !lastIdleState && !restOverlay->isActive();
+
+    if (eyeCheck->isChecked() && active) {
+        if (eyeSeconds >= eyeIntervalSpin->value() * 60) {
+            eyeSeconds = 0;
+            showToast(QStringLiteral("👀"), QStringLiteral("20-20-20 护眼时间"),
+                      QStringLiteral("请看向 6 米（20 英尺）外的远处 %1 秒，放松眼部肌肉。").arg(eyeDurationSpin->value()),
+                      eyeDurationSpin->value());
+        }
+    } else if (!eyeCheck->isChecked()) {
+        eyeSeconds = 0;
+    }
+
+    if (stretchCheck->isChecked() && active) {
+        if (stretchSeconds >= stretchIntervalSpin->value() * 60) {
+            stretchSeconds = 0;
+            static const QStringList tips = {
+                QStringLiteral("转转肩颈：缓慢左右各转 10 次，放松斜方肌。"),
+                QStringLiteral("站起来走动 2-3 分钟，倒杯水或看看窗外。"),
+                QStringLiteral("伸展腰背：双手交叉上举，向上拉伸 15 秒。"),
+                QStringLiteral("扩胸运动：双手背后交握，向后展开肩部 15 秒。"),
+                QStringLiteral("手腕放松：十指交叉，顺逆时针各转 10 圈。")
+            };
+            const QString tip = tips.at(stretchTipIndex % tips.size());
+            ++stretchTipIndex;
+            showToast(QStringLiteral("🧘"), QStringLiteral("久坐提醒"), tip, 8);
+        }
+    } else if (!stretchCheck->isChecked()) {
+        stretchSeconds = 0;
+    }
+
+    if (waterCheck->isChecked() && active) {
+        if (waterSeconds >= waterIntervalSpin->value() * 60) {
+            waterSeconds = 0;
+            showToast(QStringLiteral("💧"), QStringLiteral("喝水提醒"),
+                      QStringLiteral("起身喝一杯水（约 200ml），补充水分。"), 8);
+        }
+    } else if (!waterCheck->isChecked()) {
+        waterSeconds = 0;
+    }
+}
+
+void LifeAssistantWidget::enforceAppLimits(const QString &proc)
+{
+    if (proc.isEmpty() || isSelfProcess(proc))
+        return;
+    const QList<AppLimit> limits = collectAppLimits();
+    if (limits.isEmpty())
+        return;
+
+    for (const AppLimit &al : limits) {
+        if (!al.enabled || al.minutes <= 0)
+            continue;
+        const bool match = proc.contains(al.proc, Qt::CaseInsensitive)
+                           || al.proc.contains(proc, Qt::CaseInsensitive);
+        if (!match)
+            continue;
+
+        int used = 0;
+        const QList<QPair<QString, int>> apps = usageTracker->allApps(QDate::currentDate());
+        for (const auto &kv : apps) {
+            if (kv.first.contains(al.proc, Qt::CaseInsensitive) || al.proc.contains(kv.first, Qt::CaseInsensitive))
+                used += kv.second;
+        }
+        if (used < al.minutes * 60)
+            continue;
+
+        closeForegroundApp(proc);
+        const QDateTime now = QDateTime::currentDateTime();
+        if (!appLimitToastAt.contains(proc) || appLimitToastAt.value(proc).secsTo(now) >= 300) {
+            appLimitToastAt.insert(proc, now);
+            showToast(QStringLiteral("⛔"), QStringLiteral("已达今日使用上限"),
+                      QStringLiteral("「%1」今日已使用 %2，超过 %3 分钟上限，已为你关闭。")
+                          .arg(proc, UsageTracker::prettyDuration(used))
+                          .arg(al.minutes),
+                      8);
+        }
+        return;
+    }
+}
+
+void LifeAssistantWidget::showToast(const QString &icon, const QString &title, const QString &message, int seconds)
+{
+    if (!toast)
+        return;
+    if (toast->isActive()) {
+        toastQueue.enqueue(QStringList() << icon << title << message << QString::number(seconds));
+        return;
+    }
+    toast->showMessage(icon, title, message, seconds);
+}
+
+void LifeAssistantWidget::onToastFinished()
+{
+    if (toastQueue.isEmpty())
+        return;
+    const QStringList next = toastQueue.dequeue();
+    if (toast)
+        toast->showMessage(next.value(0), next.value(1), next.value(2), next.value(3).toInt());
+}
+
+QList<LifeAssistantWidget::AppLimit> LifeAssistantWidget::collectAppLimits() const
+{
+    QList<AppLimit> out;
+    if (!appLimitTable)
+        return out;
+    for (int r = 0; r < appLimitTable->rowCount(); ++r) {
+        const QTableWidgetItem *it = appLimitTable->item(r, 0);
+        const QString p = it ? it->text().trimmed() : QString();
+        if (p.isEmpty())
+            continue;
+        const QSpinBox *sp = qobject_cast<QSpinBox *>(appLimitTable->cellWidget(r, 1));
+        QWidget *chkHost = appLimitTable->cellWidget(r, 2);
+        const QCheckBox *ck = chkHost ? chkHost->findChild<QCheckBox *>() : nullptr;
+        AppLimit a;
+        a.proc = p;
+        a.minutes = sp ? sp->value() : 60;
+        a.enabled = ck ? ck->isChecked() : true;
+        out.append(a);
+    }
+    return out;
+}
+
+void LifeAssistantWidget::addAppLimitRow(const QString &proc, int minutes, bool enabled)
+{
+    if (!appLimitTable)
+        return;
+    const int r = appLimitTable->rowCount();
+    appLimitTable->insertRow(r);
+    appLimitTable->setItem(r, 0, new QTableWidgetItem(proc));
+
+    QSpinBox *minSpin = new QSpinBox();
+    minSpin->setRange(1, 1440);
+    minSpin->setValue(minutes > 0 ? minutes : 60);
+    minSpin->setSuffix(" 分钟");
+    minSpin->setFrame(false);
+    appLimitTable->setCellWidget(r, 1, minSpin);
+
+    QWidget *chkHost = new QWidget();
+    QHBoxLayout *chkLay = new QHBoxLayout(chkHost);
+    chkLay->setContentsMargins(0, 0, 0, 0);
+    chkLay->setAlignment(Qt::AlignCenter);
+    QCheckBox *chk = new QCheckBox();
+    chk->setChecked(enabled);
+    chkLay->addWidget(chk);
+    appLimitTable->setCellWidget(r, 2, chkHost);
+
+    QPushButton *delBtn = new QPushButton("删除");
+    connect(delBtn, &QPushButton::clicked, this, [this, delBtn]() {
+        for (int row = 0; row < appLimitTable->rowCount(); ++row) {
+            if (appLimitTable->cellWidget(row, 3) == delBtn) {
+                appLimitTable->removeRow(row);
+                break;
+            }
+        }
+    });
+    appLimitTable->setCellWidget(r, 3, delBtn);
+
+    if (proc.isEmpty()) {
+        if (QTableWidgetItem *it = appLimitTable->item(r, 0))
+            appLimitTable->editItem(it);
+    }
+}
+
+void LifeAssistantWidget::refreshStatsUi()
+{
+    if (!usageTracker || !appStatTable || !weekChart || !hourChart)
+        return;
+
+    const QDate today = QDate::currentDate();
+    const int total = usageTracker->todayTotalSeconds();
+
+    if (todayTotalLabel) {
+        todayTotalLabel->setText(QStringLiteral("今日屏幕时长：<b style='font-size:20px;color:#007aff;'>%1</b>")
+                                     .arg(UsageTracker::prettyDuration(total)));
+    }
+    if (todayContinuousLabel) {
+        todayContinuousLabel->setText(QStringLiteral("连续使用：%1").arg(UsageTracker::prettyDuration(continuousSeconds)));
+    }
+
+    const QList<QPair<QString, int>> apps = usageTracker->topApps(today, 12);
+    appStatTable->setRowCount(apps.size());
+    for (int i = 0; i < apps.size(); ++i) {
+        const QString name = apps.at(i).first;
+        const int secs = apps.at(i).second;
+        const double pct = (total > 0) ? (100.0 * secs / total) : 0.0;
+        appStatTable->setItem(i, 0, new QTableWidgetItem(name));
+        appStatTable->setItem(i, 1, new QTableWidgetItem(UsageTracker::prettyDuration(secs)));
+        QTableWidgetItem *pctItem = new QTableWidgetItem(QStringLiteral("%1%").arg(pct, 0, 'f', 1));
+        pctItem->setTextAlignment(Qt::AlignCenter);
+        appStatTable->setItem(i, 2, pctItem);
+    }
+
+    // 近 7 天每日使用（分钟）
+    QStringList weekLabels;
+    QVector<double> weekVals;
+    const QList<QPair<QDate, int>> days = usageTracker->lastDays(7);
+    for (int i = 0; i < days.size(); ++i) {
+        const QDate d = days.at(i).first;
+        weekLabels << ((d == today) ? QStringLiteral("今天") : d.toString("M/d"));
+        weekVals << (days.at(i).second / 60.0);
+    }
+    weekChart->setData(weekLabels, weekVals, weekVals.size() - 1);
+
+    // 今日分时使用（分钟）
+    const QVector<int> hourly = usageTracker->hourlySeconds(today);
+    QStringList hourLabels;
+    QVector<double> hourVals;
+    for (int h = 0; h < 24; ++h) {
+        hourLabels << QString::number(h);
+        hourVals << (hourly.value(h, 0) / 60.0);
+    }
+    hourChart->setData(hourLabels, hourVals, QTime::currentTime().hour());
+}
+
+void LifeAssistantWidget::exportStatsCsv()
+{
+    if (!usageTracker)
+        return;
+    const QString defaultPath = QDir::homePath() + QStringLiteral("/电脑使用统计_")
+                                + QDate::currentDate().toString("yyyyMMdd") + QStringLiteral(".csv");
+    const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("导出使用统计"), defaultPath,
+                                                      QStringLiteral("CSV 文件 (*.csv)"));
+    if (path.isEmpty())
+        return;
+
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        QMessageBox::warning(this, QStringLiteral("导出失败"), QStringLiteral("无法写入文件：\n%1").arg(path));
+        return;
+    }
+
+    QTextStream ts(&f);
+#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+    ts.setCodec("UTF-8");
+#endif
+    ts.setGenerateByteOrderMark(true);
+
+    ts << QStringLiteral("日期,程序,使用时长(秒),使用时长\n");
+    const QList<QPair<QDate, int>> days = usageTracker->lastDays(7);
+    for (const auto &day : days) {
+        const QList<QPair<QString, int>> apps = usageTracker->allApps(day.first);
+        for (const auto &app : apps) {
+            ts << day.first.toString("yyyy-MM-dd") << ','
+               << QStringLiteral("\"%1\"").arg(QString(app.first).replace('"', QStringLiteral("\"\""))) << ','
+               << app.second << ','
+               << UsageTracker::prettyDuration(app.second) << '\n';
+        }
+    }
+    ts << '\n' << QStringLiteral("日期,总时长(秒),总时长\n");
+    for (const auto &day : days) {
+        ts << day.first.toString("yyyy-MM-dd") << ','
+           << day.second << ','
+           << UsageTracker::prettyDuration(day.second) << '\n';
+    }
+    f.close();
+
+    QMessageBox::information(this, QStringLiteral("导出成功"), QStringLiteral("使用统计已导出到：\n%1").arg(path));
+}
+
+void LifeAssistantWidget::clearTodayStats()
+{
+    if (!usageTracker)
+        return;
+    if (QMessageBox::question(this, QStringLiteral("确认"), QStringLiteral("确定要清空今日的使用统计吗？此操作不可恢复。"))
+        != QMessageBox::Yes)
+        return;
+    usageTracker->clearToday();
+    appLimitToastAt.clear();
+    refreshStatsUi();
 }

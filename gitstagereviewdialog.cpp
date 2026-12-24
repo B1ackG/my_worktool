@@ -6,6 +6,7 @@
 #include <QCheckBox>
 #include <QHash>
 #include <QHBoxLayout>
+#include <QStringList>
 #include <QHeaderView>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -17,8 +18,11 @@
 #include <QPushButton>
 #include <QTableWidget>
 #include <QTableWidgetItem>
+#include <QThread>
 #include <QTimer>
 #include <QVBoxLayout>
+
+#include <memory>
 
 namespace {
 enum Col {
@@ -81,6 +85,64 @@ QString formatSize(qint64 bytes)
     if (bytes < 1024 * 1024)
         return QStringLiteral("%1KB").arg(bytes / 1024.0, 0, 'f', 1);
     return QStringLiteral("%1MB").arg(bytes / (1024.0 * 1024.0), 0, 'f', 1);
+}
+
+QString classifySystemPrompt()
+{
+    return QStringLiteral(
+        "你是 Git 暂存审查助手，判断每个未提交路径是否应该暂存并提交到远程仓库。\n"
+        "不要假设项目类型；根据路径和 diff 自行判断（可能是 Qt/C++、Python、前端或混合仓库）。\n"
+        "权限：使用者 > 你(AI) > 本地规则分类。规则分类（正常/可疑/危险）只是参考，你有权覆盖，"
+        "包括对「危险/blocked」设 stage=true（将强制 git add -f）。\n"
+        "判断原则：\n"
+        "1) 看改动内容，不要只看扩展名。已跟踪源码是候选，不是自动通过。\n"
+        "2) 同一功能的配套测试、前端、文档应一起 stage=true，不要因为「只是文档/测试」就拆掉。\n"
+        "3) 下列情况 stage=false：密钥/token/.env/本机绝对路径、调试残留或临时实验、"
+        "明显未完成且会破坏构建的 WIP、与当前主线无关的夹带改动、生成物/缓存/构建产物/日志。\n"
+        "4) 构建产物、中间文件、本机配置、日志、密钥、.user、明显垃圾默认不提交。\n"
+        "5) third_party 下为运行时依赖且体积合理的二进制（如 OpenSSL DLL）+ LICENSE/README 可提交；"
+        "完整 SDK 解压树、超大缓存包通常不提交。\n"
+        "6) 未跟踪的杂散数据（csv/日志/临时 txt）默认不提交；若明显是项目需要的资产可 stage=true。\n"
+        "7) 对危险项：仅在确有提交必要时 stage=true，并在 reason 说明为何覆盖规则。\n"
+        "8) 规则原因含「工程引用」的路径，表示该文件被 .qrc/.ui/.pro/.pri 引用，"
+        "是工程实际使用的资源（图片、qml、字体等），即使命中忽略规则也应 stage=true。\n"
+        "9) 「匹配忽略规则: !xxx」这类否定规则表示文件**未被忽略**，不要当作应忽略处理。\n"
+        "10) `.workbuddy/` 等本地预览/沙箱目录是本机调试产物，默认 stage=false；"
+        "不要因为里面有源码扩展名就建议提交。\n"
+        "reason 必须基于 diff 说清为什么提交或不提交，禁止只写「源码文件，应提交」这种只看类型的套话。\n"
+        "只输出 JSON，不要 Markdown，不要解释。格式：\n"
+        "{\"files\":[{\"path\":\"相对路径\",\"stage\":true,\"reason\":\"一句话中文原因\"}]}\n"
+        "必须为输入中的每个 path 给出一条；path 必须与输入完全一致。");
+}
+
+QString buildClassifyUserPromptFor(const QString &repoDir, const QVector<GitStageEntry> &entries)
+{
+    QStringList lines;
+    lines << QStringLiteral("仓库：%1").arg(repoDir);
+    const QString stat = GitStageGuard::collectDiffStat(repoDir);
+    lines << QStringLiteral("【diff --stat】");
+    lines << (stat.isEmpty() ? QStringLiteral("(无)") : stat);
+    lines << QString();
+    lines << QStringLiteral("待分类文件（必须每条都给 stage）。看 diff 内容，不要只看扩展名：");
+
+    const QHash<QString, QString> diffs = GitStageGuard::collectPendingDiffs(repoDir, entries);
+
+    for (const GitStageEntry &e : entries) {
+        const QString key = normalizePathKey(e.path);
+        lines << QStringLiteral("---");
+        lines << QStringLiteral("path: %1").arg(e.path);
+        lines << QStringLiteral("git: %1").arg(e.xyStatus);
+        lines << QStringLiteral("规则分类: %1").arg(GitStageGuard::riskLabel(e.risk));
+        lines << QStringLiteral("大小: %1").arg(formatSize(e.sizeBytes));
+        lines << QStringLiteral("规则原因: %1")
+                     .arg(e.reason.isEmpty() ? QStringLiteral("-") : e.reason);
+        lines << QStringLiteral("diff:");
+        const QString snippet = diffs.value(key);
+        lines << (snippet.trimmed().isEmpty() ? QStringLiteral("(无)") : snippet);
+    }
+    lines << QStringLiteral("---");
+    lines << QStringLiteral("请返回 JSON，决定每个 path 的 stage true/false。");
+    return lines.join(QLatin1Char('\n'));
 }
 } // namespace
 
@@ -273,7 +335,7 @@ void GitStageReviewDialog::startDeepSeekClassify(bool interactive)
 {
     if (!m_deepSeek)
         return;
-    if (m_deepSeek->isBusy()) {
+    if (m_deepSeek->isBusy() || m_collectingPrompt) {
         if (interactive) {
             QMessageBox::information(this, QStringLiteral("DeepSeek"),
                                      QStringLiteral("已有请求进行中，请稍候。"));
@@ -297,48 +359,41 @@ void GitStageReviewDialog::startDeepSeekClassify(bool interactive)
         return;
     }
 
-    const QString systemPrompt = QStringLiteral(
-        "你是 Git 暂存审查助手，负责判断哪些未提交路径「应该暂存并提交」。\n"
-        "项目是 Qt/C++（qmake）桌面应用仓库。\n"
-        "权限：使用者 > 你(AI) > 本地规则分类。规则分类（正常/可疑/危险）只是参考，你有权覆盖，"
-        "包括对「危险/blocked」设 stage=true（将强制 git add -f）。\n"
-        "判断原则：\n"
-        "1) 源码/工程文件（.cpp/.h/.pro/.qml/.pri/.qrc/.ui 等）及配套文档（README、LICENSE）通常应提交。\n"
-        "2) 构建产物、中间文件、本机配置、日志、密钥、.user、明显垃圾默认不提交。\n"
-        "3) third_party 下为运行时依赖且体积合理的二进制（如 OpenSSL DLL）+ LICENSE/README 可提交；"
-        "完整 SDK 解压树、超大缓存包通常不提交。\n"
-        "4) 未跟踪的杂散数据（csv/日志/临时 txt）默认不提交；若明显是项目需要的资产可 stage=true。\n"
-        "5) 对危险项：仅在确有提交必要时 stage=true，并在 reason 说明为何覆盖规则。\n"
-        "6) 规则原因含「工程引用」的路径，表示该文件被 .qrc/.ui/.pro/.pri 引用，"
-        "是工程实际使用的资源（图片、qml、字体等），即使命中忽略规则也应 stage=true。\n"
-        "7) 「匹配忽略规则: !xxx」这类否定规则表示文件**未被忽略**，不要当作应忽略处理。\n"
-        "8) `.workbuddy/` 等本地预览/沙箱目录是本机调试产物，默认 stage=false；"
-        "不要因为里面有 .cpp 就建议提交。\n"
-        "只输出 JSON，不要 Markdown，不要解释。格式：\n"
-        "{\"files\":[{\"path\":\"相对路径\",\"stage\":true,\"reason\":\"一句话中文原因\"}]}\n"
-        "必须为输入中的每个 path 给出一条；path 必须与输入完全一致。");
-
     m_classifyInteractive = interactive;
+    m_collectingPrompt = true;
     setDeepSeekBusy(true);
-    m_lblAiStatus->setText(QStringLiteral("DeepSeek：正在分类哪些文件应提交…"));
-    m_deepSeek->chat(systemPrompt, buildClassifyUserPrompt());
+    if (m_btnOk)
+        m_btnOk->setEnabled(false);
+    m_lblAiStatus->setText(QStringLiteral("DeepSeek：正在收集 diff…"));
+
+    const QString repoDir = m_repoDir;
+    const QVector<GitStageEntry> entries = m_entries;
+    auto prompt = std::make_shared<QString>();
+    auto *thread = QThread::create([repoDir, entries, prompt]() {
+        *prompt = buildClassifyUserPromptFor(repoDir, entries);
+    });
+    if (!thread) {
+        sendClassifyRequest(buildClassifyUserPromptFor(repoDir, entries));
+        return;
+    }
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    connect(thread, &QThread::finished, this, [this, prompt]() {
+        sendClassifyRequest(*prompt);
+    });
+    thread->start();
 }
 
-QString GitStageReviewDialog::buildClassifyUserPrompt() const
+void GitStageReviewDialog::sendClassifyRequest(const QString &userPrompt)
 {
-    QStringList lines;
-    lines << QStringLiteral("仓库：%1").arg(m_repoDir);
-    lines << QStringLiteral("待分类文件列表（path | git状态 | 规则分类 | 大小 | 规则原因）：");
-    for (const GitStageEntry &e : m_entries) {
-        lines << QStringLiteral("%1 | %2 | %3 | %4 | %5")
-                     .arg(e.path,
-                          e.xyStatus,
-                          GitStageGuard::riskLabel(e.risk),
-                          formatSize(e.sizeBytes),
-                          e.reason.isEmpty() ? QStringLiteral("-") : e.reason);
+    m_collectingPrompt = false;
+    if (m_btnOk)
+        m_btnOk->setEnabled(true);
+    if (!m_deepSeek) {
+        setDeepSeekBusy(false);
+        return;
     }
-    lines << QStringLiteral("请返回 JSON，决定每个 path 的 stage true/false。");
-    return lines.join(QLatin1Char('\n'));
+    m_lblAiStatus->setText(QStringLiteral("DeepSeek：正在分类哪些文件应提交…"));
+    m_deepSeek->chat(classifySystemPrompt(), userPrompt);
 }
 
 bool GitStageReviewDialog::applyDeepSeekClassification(const QString &content, QString *errorOut)
@@ -551,8 +606,10 @@ void GitStageReviewDialog::onAcceptClicked()
             continue;
 
         m_selectedPaths << e.path;
-        if (e.risk == GitStageRisk::Blocked
-            || GitStageGuard::isBlockedPath(m_repoDir, e.path, nullptr))
+        // Use the classification from collectPending. Do NOT call isBlockedPath
+        // per row — that spawns git check-ignore once per file and freezes
+        // STM32 / HAL trees with hundreds of paths.
+        if (e.risk == GitStageRisk::Blocked)
             forcePaths << e.path;
     }
 
@@ -568,11 +625,14 @@ void GitStageReviewDialog::onAcceptClicked()
     }
 
     if (!forcePaths.isEmpty()) {
+        QString listed = forcePaths.mid(0, 40).join(QLatin1Char('\n'));
+        if (forcePaths.size() > 40)
+            listed += QStringLiteral("\n…还有 %1 个").arg(forcePaths.size() - 40);
         const QMessageBox::StandardButton reply = QMessageBox::question(
             this, QStringLiteral("强制暂存危险路径"),
             QStringLiteral("以下路径规则上为「危险」（匹配忽略规则等），但用户/AI 已勾选，"
                            "将使用 git add -f 强制暂存：\n\n%1\n\n是否继续？")
-                .arg(forcePaths.join(QLatin1Char('\n'))),
+                .arg(listed),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
         if (reply != QMessageBox::Yes)
             return;

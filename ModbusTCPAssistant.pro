@@ -18,6 +18,9 @@ SOURCES += \
     mainwindow.cpp \
     modbusslave.cpp \
     lifeassistantwidget.cpp \
+    usagetracker.cpp \
+    restoverlay.cpp \
+    todoboard.cpp \
     ruledialog.cpp \
     inputquickermanager.cpp \
     inputquickerwidget.cpp \
@@ -44,6 +47,9 @@ HEADERS += \
     mainwindow.h \
     modbusslave.h \
     lifeassistantwidget.h \
+    usagetracker.h \
+    restoverlay.h \
+    todoboard.h \
     capturewindow.h \
     ruledialog.h \
     inputquickermanager.h \

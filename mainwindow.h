@@ -273,7 +273,7 @@ private slots:
     void onGitAutoDiffReminderTick();
     void onGitOpenIgnoreClicked();
     void onGitGetSshKeyClicked(); // 新增：获取SSH公钥
-    void onGitRemoteAddClicked(); // 新增：链接远程仓库
+    void onGitRemoteAddClicked(); // 链接远程：init / 首次提交 / main / origin / push
     void onGitRemoteProtocolClicked();
     void onGitQuickBranchSwitchClicked();
     void onGitCheckIgnoreClicked();
@@ -570,6 +570,9 @@ private:
     bool gitPendingBlinkOn = false;
     bool gitPendingAlertActive = false;
     QString gitPendingLastTraySignature;
+    QStringList gitPendingEntries; // 状态栏紧凑显示的待处理仓库（如“仓库名（未提交 · 未推送 2）”）
+    QStringList gitPendingPaths;   // 与 gitPendingEntries 一一对应的仓库绝对路径
+    int gitPendingShownCount = 0;  // 当前状态栏完整显示了多少个仓库
     QLabel *lblGitNetworkStatus = nullptr;
     QProgressBar *barGitNetworkBusy = nullptr;
     QPushButton *btnGitCancelNetwork = nullptr;
@@ -835,6 +838,10 @@ private:
     void flushHmiTestLog(int exitCode, QProcess::ExitStatus status);
     void showHmiTestPage();
     void refreshGitPendingStatusBar();
+    /** 按状态栏当前宽度排布待处理仓库文本：能放几个放几个，放不下的汇总为“另有 N 仓”。 */
+    void applyGitPendingStatusLayout();
+    /** 状态栏放不下时点击“另有 N 仓”弹出的剩余仓库菜单。 */
+    void showGitPendingOverflowMenu();
     void setGitPendingAlertActive(bool active);
     void applyGitPendingBlinkStyle();
     void maybeNotifyGitPendingTray(bool hasPending, const QString &body);
@@ -844,6 +851,9 @@ private:
     bool gitHasUnstagedChanges(const QString &workDir) const;
     /** Staging review gate: dialog + selective git add. Returns false if cancelled/refused. */
     bool gitStageWithReview(const QString &workDir);
+    /** Add or update remote; reuses an existing remote that already points at url. */
+    bool ensureGitRemoteConfigured(const QString &workDir, const QString &remoteName,
+                                   const QString &url, QString *usedNameOut = nullptr);
     /** True if index contains blocked paths (e.g. *.log). */
     bool gitStagedHasBlockedPaths(const QString &workDir, QStringList *blockedOut = nullptr) const;
     int gitUnpushedCommitCount(const QString &workDir) const;

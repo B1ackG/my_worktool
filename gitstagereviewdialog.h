@@ -40,7 +40,7 @@ private:
     QStringList pathsForIgnoreSuggestion() const;
     void setDeepSeekBusy(bool busy);
     void startDeepSeekClassify(bool interactive);
-    QString buildClassifyUserPrompt() const;
+    void sendClassifyRequest(const QString &userPrompt);
     bool applyDeepSeekClassification(const QString &content, QString *errorOut);
 
     QString m_repoDir;
@@ -61,6 +61,7 @@ private:
     bool m_uncacheBlocked = false;
     bool m_aiApplied = false;
     bool m_classifyInteractive = false;
+    bool m_collectingPrompt = false;
 };
 
 #endif // GITSTAGEREVIEWDIALOG_H

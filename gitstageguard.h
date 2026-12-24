@@ -79,12 +79,34 @@ public:
     static QStringList trackedIgnoredPaths(const QString &repoDir);
 
     /**
+     * `git add -f` via --pathspec-from-file (avoids Windows argv length limits).
+     * Falls back to chunked `git add -f --` if the Git version is too old.
+     */
+    static bool addForced(const QString &repoDir, const QStringList &paths, QString *error = nullptr);
+
+    /** `git rm -r --cached` for the given paths, same stdin pathspec strategy. */
+    static bool removeCached(const QString &repoDir, const QStringList &paths, QString *error = nullptr);
+
+    /**
      * Assets referenced by .qrc / .ui / .pro / .pri, keyed by lower-cased repo-relative path.
      * Values hold the referencing file (e.g. "res.qrc") for the reason text.
      */
     static QHash<QString, QString> referencedAssets(const QString &repoDir);
 
     static QString riskLabel(GitStageRisk risk);
+
+    /**
+     * Unified-diff snippets keyed by repo-relative path, for AI staging review.
+     * Tracked paths come from `git diff` + `git diff --cached`; untracked text
+     * files get a short content preview. Snippets are truncated per-file and in total.
+     */
+    static QHash<QString, QString> collectPendingDiffs(const QString &repoDir,
+                                                       const QVector<GitStageEntry> &entries,
+                                                       int perFileMaxChars = 4000,
+                                                       int totalMaxChars = 80000);
+
+    /** `git diff HEAD --stat` overview for the classify prompt. */
+    static QString collectDiffStat(const QString &repoDir);
 };
 
 #endif // GITSTAGEGUARD_H
