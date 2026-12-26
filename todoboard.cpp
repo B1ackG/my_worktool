@@ -856,6 +856,7 @@ void TodoBoard::load()
     QSettings s(QStringLiteral("MyCompany"), QStringLiteral("LifeAssistant"));
     m_papers.clear();
     QSet<QString> usedItemIds;
+    bool needPersist = false;
 
     const QByteArray raw = s.value(QStringLiteral("todo_papers_v1")).toByteArray();
     if (!raw.isEmpty()) {
@@ -878,11 +879,16 @@ void TodoBoard::load()
                 it.text = io.value(QStringLiteral("t")).toString();
                 it.done = io.value(QStringLiteral("d")).toBool(false);
                 it.doneAt = static_cast<qint64>(io.value(QStringLiteral("da")).toDouble(0));
-                // 旧数据里已完成但没有完成时间：视为今天完成，先显示，跨天后自动隐藏
-                if (it.done && it.doneAt <= 0)
+                // 旧数据里已完成但没有完成时间：视为今天完成，先显示，跨天后自动隐藏。
+                // 必须立刻把补出的时间写回存储，否则每次启动都会被重新当成“今天完成”。
+                if (it.done && it.doneAt <= 0) {
                     it.doneAt = QDateTime::currentMSecsSinceEpoch();
-                if (!it.done)
+                    needPersist = true;
+                }
+                if (!it.done && it.doneAt != 0) {
                     it.doneAt = 0;
+                    needPersist = true;
+                }
                 if (it.id.isEmpty() || usedItemIds.contains(it.id))
                     it.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
                 usedItemIds.insert(it.id);
@@ -902,6 +908,8 @@ void TodoBoard::load()
 
     syncCapsules();
     layoutCapsules();
+    if (needPersist)
+        saveNow();
 }
 
 void TodoBoard::scheduleSave()

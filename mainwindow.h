@@ -370,7 +370,7 @@ private:
     QString autostartDesktopFilePath() const;
     QString autostartShortcutFilePath() const;
     QString autostartRegistryKey() const;
-    void repairWindowsAutostartIfNeeded();
+    void refreshAutostartEntryIfNeeded();
     CloseBehavior closeBehavior() const;
     void setCloseBehavior(CloseBehavior behavior);
     bool promptCloseBehavior(CloseBehavior *chosenOut);

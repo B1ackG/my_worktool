@@ -1295,7 +1295,7 @@ MainWindow::MainWindow(QWidget *parent)
     createWidgets();
     createLayouts();
     createMenus();
-    repairWindowsAutostartIfNeeded();
+    refreshAutostartEntryIfNeeded();
     createConnections();
     setupSystemTray();
     connect(qApp, &QGuiApplication::commitDataRequest,
@@ -3366,6 +3366,91 @@ bool writeAutostartLaunchVbs(const QString &vbsPath, const QString &exePath, con
     }
     return true;
 }
+
+QString normalizedWindowsPath(const QString &path)
+{
+    return QDir::toNativeSeparators(QDir::cleanPath(QDir::fromNativeSeparators(path)));
+}
+
+bool readWindowsShortcut(const QString &lnkPath, QString *targetOut, QString *argsOut)
+{
+    const HRESULT initHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool needUninit = (initHr == S_OK);
+    if (FAILED(initHr) && initHr != RPC_E_CHANGED_MODE && initHr != S_FALSE)
+        return false;
+
+    IShellLinkW *link = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW,
+                                  reinterpret_cast<void **>(&link));
+    if (FAILED(hr) || !link) {
+        if (needUninit)
+            CoUninitialize();
+        return false;
+    }
+
+    bool ok = false;
+    IPersistFile *persist = nullptr;
+    hr = link->QueryInterface(IID_IPersistFile, reinterpret_cast<void **>(&persist));
+    if (SUCCEEDED(hr) && persist) {
+        const QString nativeLnk = QDir::toNativeSeparators(lnkPath);
+        if (SUCCEEDED(persist->Load(reinterpret_cast<const wchar_t *>(nativeLnk.utf16()), STGM_READ))) {
+            wchar_t target[4096] = {};
+            if (SUCCEEDED(link->GetPath(target, 4096, nullptr, 0))) {
+                if (targetOut)
+                    *targetOut = QString::fromWCharArray(target);
+                ok = true;
+            }
+            wchar_t args[4096] = {};
+            if (SUCCEEDED(link->GetArguments(args, 4096)) && argsOut)
+                *argsOut = QString::fromWCharArray(args);
+        }
+        persist->Release();
+    }
+    link->Release();
+    if (needUninit)
+        CoUninitialize();
+    return ok;
+}
+
+QString readUtf16LeText(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return QString();
+    const QByteArray data = file.readAll();
+    if (data.size() < 2)
+        return QString();
+    const int offset = (static_cast<uchar>(data.at(0)) == 0xFF && static_cast<uchar>(data.at(1)) == 0xFE) ? 2 : 0;
+    const int chars = (data.size() - offset) / 2;
+    return QString::fromUtf16(reinterpret_cast<const ushort *>(data.constData() + offset), chars);
+}
+
+// True only when the startup shortcut launches *this* executable (directly or
+// through autostart-launch.vbs). A shortcut left over from an older build dir
+// must not be treated as up to date.
+bool windowsAutostartEntryMatchesExe(const QString &shortcutPath, const QString &vbsPath,
+                                     const QString &exePath)
+{
+    QString target;
+    QString args;
+    if (!readWindowsShortcut(shortcutPath, &target, &args))
+        return false;
+
+    const QString nativeExe = normalizedWindowsPath(exePath);
+    const QString nativeTarget = normalizedWindowsPath(target);
+    if (!nativeTarget.isEmpty() && nativeTarget.compare(nativeExe, Qt::CaseInsensitive) == 0)
+        return true;
+
+    // Unpackaged builds go through wscript.exe -> autostart-launch.vbs -> exe.
+    const QString windir = qEnvironmentVariable("WINDIR", QStringLiteral("C:/Windows"));
+    const QString wscript = normalizedWindowsPath(windir + QStringLiteral("/System32/wscript.exe"));
+    if (nativeTarget.compare(wscript, Qt::CaseInsensitive) != 0)
+        return false;
+    const QString nativeVbs = normalizedWindowsPath(vbsPath);
+    if (!args.contains(nativeVbs, Qt::CaseInsensitive))
+        return false;
+    return readUtf16LeText(vbsPath).contains(nativeExe, Qt::CaseInsensitive);
+}
 #endif
 
 } // namespace
@@ -3548,25 +3633,48 @@ void MainWindow::onAutostartToggled(bool checked)
 #endif
 }
 
-void MainWindow::repairWindowsAutostartIfNeeded()
+void MainWindow::refreshAutostartEntryIfNeeded()
 {
+    const QString currentExe = QCoreApplication::applicationFilePath();
 #ifdef Q_OS_WIN
     const QString shortcutPath = autostartShortcutFilePath();
+    const QString vbsPath = windowsAutostartVbsPath();
     const bool hasShortcut = QFile::exists(shortcutPath);
 
     const QString stored = readRunValue(autostartRegistryKey());
     const bool hasRun = !stored.isEmpty();
 
-    if (hasShortcut && hasRun) {
-        removeLegacyRunValue(autostartRegistryKey());
-        setStartupApproved(QFileInfo(shortcutPath).fileName(), true, true);
+    if (hasShortcut) {
+        if (hasRun) {
+            removeLegacyRunValue(autostartRegistryKey());
+            setStartupApproved(QFileInfo(shortcutPath).fileName(), true, true);
+        }
+        if (windowsAutostartEntryMatchesExe(shortcutPath, vbsPath, currentExe))
+            return;
+        // The startup entry still points at an older build (for example another
+        // Qt Creator build directory). Repoint it at the build being run now so
+        // the next boot starts the latest version.
+        if (setAutostartEnabled(true))
+            syncAutostartActionState();
         return;
     }
-    if (hasShortcut)
-        return;
     if (!hasRun)
         return;
 
+    if (setAutostartEnabled(true))
+        syncAutostartActionState();
+#else
+    const QString desktopPath = autostartDesktopFilePath();
+    if (!QFile::exists(desktopPath))
+        return;
+    QFile file(desktopPath);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+        return;
+    const QString content = QString::fromUtf8(file.readAll());
+    file.close();
+    if (content.contains(currentExe))
+        return;
+    // Desktop entry still launches an older build; rewrite it to this exe.
     if (setAutostartEnabled(true))
         syncAutostartActionState();
 #endif

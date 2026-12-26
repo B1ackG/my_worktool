@@ -2,7 +2,10 @@
 #include "appstyle.h"
 #include "numericexpr.h"
 #include <QApplication>
+#include <QDir>
+#include <QFileInfo>
 #include <QProcess>
+#include <QSettings>
 #include <QStyleFactory>
 
 #ifdef Q_OS_WIN
@@ -69,6 +72,41 @@ static void prepareWindowsAppEnvironment()
 }
 #endif
 
+namespace {
+
+QString normalizedExePath(const QString &path)
+{
+    return QDir::toNativeSeparators(QDir::cleanPath(QDir::fromNativeSeparators(path)));
+}
+
+bool sameExecutable(const QString &a, const QString &b)
+{
+#ifdef Q_OS_WIN
+    return normalizedExePath(a).compare(normalizedExePath(b), Qt::CaseInsensitive) == 0;
+#else
+    return normalizedExePath(a) == normalizedExePath(b);
+#endif
+}
+
+// If the startup entry still launches an older build, hand over to the build
+// that was last run manually (recorded in QSettings) and let the old process
+// exit. The newer process then refreshes the startup entry to itself.
+bool handOffToLatestExecutable()
+{
+    const QString currentExe = QCoreApplication::applicationFilePath();
+    QSettings settings(QStringLiteral("LiChenYang"), QStringLiteral("LinuxHelper"));
+    const QString latestExe = settings.value(QStringLiteral("autostart/lastExePath")).toString();
+    if (latestExe.isEmpty() || sameExecutable(latestExe, currentExe))
+        return false;
+    if (!QFileInfo::exists(latestExe))
+        return false;
+    if (!QCoreApplication::arguments().contains(QStringLiteral("--autostart")))
+        return false;
+    return QProcess::startDetached(latestExe, QStringList() << QStringLiteral("--autostart"));
+}
+
+} // namespace
+
 int main(int argc, char *argv[])
 {
 #ifdef Q_OS_WIN
@@ -93,6 +131,17 @@ int main(int argc, char *argv[])
 
     // Keep process alive when main window is hidden to the system tray.
     QApplication::setQuitOnLastWindowClosed(false);
+
+    if (handOffToLatestExecutable())
+        return 0;
+
+    // Remember the build that actually runs so a stale startup entry can hand
+    // off to it on the next boot.
+    {
+        QSettings settings(QStringLiteral("LiChenYang"), QStringLiteral("LinuxHelper"));
+        settings.setValue(QStringLiteral("autostart/lastExePath"),
+                          normalizedExePath(QCoreApplication::applicationFilePath()));
+    }
 
     MainWindow w;
     w.show();
