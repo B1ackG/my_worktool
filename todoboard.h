@@ -57,9 +57,12 @@ protected:
     void enterEvent(QEvent *event) override;
     void leaveEvent(QEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
     void contextMenuEvent(QContextMenuEvent *event) override;
 
 private:
+    QRect iconHitRect() const;
+
     QString m_itemId;
     QString m_paperId;
     TodoBoard *m_board = nullptr;
@@ -67,39 +70,51 @@ private:
     QString m_paperTitle;
     bool m_done = false;
     bool m_hover = false;
+    bool m_iconHover = false;
 };
 
-// 悬停预览卡片：显示该条待办的完整内容，可直接勾选；点击空白处展开所在清单
-class TodoPreviewCard : public QWidget
+// 桌面右侧“添加待办”入口胶囊：始终贴边显示，点击弹出快捷输入框，方便随时记一条待办
+class TodoAddCapsule : public QWidget
 {
     Q_OBJECT
 public:
-    explicit TodoPreviewCard(TodoBoard *board, QWidget *parent = nullptr);
-
-    void setItem(const TodoPaper &paper, const QString &itemId);
-    void updateHeader(const TodoPaper &paper);
-    QString itemId() const { return m_itemId; }
-    QString paperId() const { return m_paperId; }
+    explicit TodoAddCapsule(TodoBoard *board, QWidget *parent = nullptr);
 
 protected:
     void paintEvent(QPaintEvent *event) override;
     void enterEvent(QEvent *event) override;
     void leaveEvent(QEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
-    bool eventFilter(QObject *watched, QEvent *event) override;
-
-private slots:
-    void onItemChanged(QListWidgetItem *item);
+    void contextMenuEvent(QContextMenuEvent *event) override;
 
 private:
     TodoBoard *m_board = nullptr;
-    QString m_itemId;
-    QString m_paperId;
+    bool m_hover = false;
+};
+
+// 快捷添加待办弹出卡片：输入内容回车即保存，可连续添加多条
+class TodoQuickAddCard : public QWidget
+{
+    Q_OBJECT
+public:
+    explicit TodoQuickAddCard(TodoBoard *board, QWidget *parent = nullptr);
+
+    void openFor(const QString &paperTitle);
+    void focusInput();
+
+protected:
+    void paintEvent(QPaintEvent *event) override;
+    void keyPressEvent(QKeyEvent *event) override;
+
+private slots:
+    void submit();
+
+private:
+    TodoBoard *m_board = nullptr;
     QLabel *m_titleLabel = nullptr;
-    QLabel *m_countLabel = nullptr;
-    QLabel *m_footerLabel = nullptr;
-    QListWidget *m_list = nullptr;
-    bool m_updating = false;
+    QLabel *m_targetLabel = nullptr;
+    QLineEdit *m_edit = nullptr;
+    QLabel *m_hintLabel = nullptr;
 };
 
 // 弹出编辑窗口（无边框卡片，按住顶部可自由拖动，位置记忆）
@@ -144,7 +159,7 @@ private:
     QPoint m_dragOffset;
 };
 
-// 待办管理器：数据、持久化、胶囊/预览/编辑窗口的生命周期与布局
+// 待办管理器：数据、持久化、胶囊/编辑窗口的生命周期与布局
 class TodoBoard : public QObject
 {
     Q_OBJECT
@@ -175,18 +190,18 @@ public:
     void toggleEditor(const QString &paperId);
     void setEditorPosition(const QString &paperId, int x, int y);
 
-    // 胶囊 / 预览卡片的悬停联动
-    void onCapsuleHoverEnter(const QString &itemId);
-    void onCapsuleHoverLeave(const QString &itemId);
-    void onPreviewHoverEnter();
-    void onPreviewHoverLeave();
+    // 右侧“添加待办”入口与快捷输入卡片
+    void toggleQuickAdd();
+    void openQuickAdd();
+    void hideQuickAdd();
+    void submitQuickAdd(const QString &text);
+    QString quickAddPaperId() const;
 
 signals:
     void papersChanged();
 
 private slots:
     void saveNow();
-    void onPreviewHideTimeout();
 
 private:
     TodoPaper *findPaper(const QString &id);
@@ -196,19 +211,15 @@ private:
     void afterMutation(const QString &paperId, const QString &source);
     void syncCapsules();
     void layoutCapsules();
-    void updatePreview();
-    void positionPreview(const QString &itemId);
-    void hidePreviewNow();
     QRect primaryAvail() const;
 
     QList<TodoPaper> m_papers;
     QHash<QString, TodoCapsule *> m_capsules; // itemId -> 胶囊
     QHash<QString, TodoPaperWindow *> m_windows; // paperId -> 编辑窗口
-    TodoPreviewCard *m_preview = nullptr;
-    QString m_previewItemId;
+    TodoAddCapsule *m_addCapsule = nullptr;
+    TodoQuickAddCard *m_quickAdd = nullptr;
     QDate m_lastDay;
     QTimer m_saveTimer;
-    QTimer m_previewHideTimer;
     QTimer m_dayTimer;
 };
 

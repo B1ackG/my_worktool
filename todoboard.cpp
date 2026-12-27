@@ -55,9 +55,10 @@ const int kCapsuleMinWidth = 168;
 const int kCapsuleMaxWidth = 460;
 const int kCapsuleFontPx = 22;
 const int kCapsuleGap = 12;
-const int kPreviewWidth = 348;
+const int kQuickAddWidth = 348;
 const int kEditorWidth = 344;
 const int kCapsuleTopMargin = 110;
+const int kAddCapsuleWidth = 180;
 
 // 今天完成的待办：沉底并淡化显示；更早完成的待办不再显示在桌面右侧
 bool isDoneToday(const TodoItem &it)
@@ -73,13 +74,6 @@ bool isShownOnDesktop(const TodoItem &it)
     return !it.done || isDoneToday(it);
 }
 
-int todoItemHeight(const QString &text, const QFont &font, int textWidth)
-{
-    QFontMetrics fm(font);
-    const QRect br = fm.boundingRect(QRect(0, 0, qMax(40, textWidth), 2000), Qt::TextWordWrap, text);
-    return qMax(26, br.height() + 8);
-}
-
 } // namespace
 
 // ===================== TodoCapsule =====================
@@ -93,7 +87,14 @@ TodoCapsule::TodoCapsule(const QString &itemId, const QString &paperId, TodoBoar
     setAttribute(Qt::WA_ShowWithoutActivating);
     setAttribute(Qt::WA_QuitOnClose, false);
     setCursor(Qt::PointingHandCursor);
+    setMouseTracking(true);
     setFixedSize(220, kCapsuleHeight);
+}
+
+QRect TodoCapsule::iconHitRect() const
+{
+    // 左侧状态方框的可点击热区（比图标略大，便于点中）
+    return QRect(kCapsuleIconCx - 18, (height() - 36) / 2, 36, 36);
 }
 
 void TodoCapsule::setContent(const QString &text, bool done, const QString &paperTitle)
@@ -101,7 +102,20 @@ void TodoCapsule::setContent(const QString &text, bool done, const QString &pape
     m_text = text;
     m_done = done;
     m_paperTitle = paperTitle;
-    setToolTip(paperTitle.isEmpty() ? text : QStringLiteral("%1\n%2").arg(paperTitle, text));
+    if (done) {
+        // 已完成的半透明胶囊不再响应鼠标：不可点击、无悬停高亮、无右键菜单，点击会穿透到下层
+        m_hover = false;
+        m_iconHover = false;
+        setCursor(Qt::ArrowCursor);
+        setToolTip(paperTitle.isEmpty() ? text : QStringLiteral("%1\n%2").arg(paperTitle, text));
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    } else {
+        setCursor(Qt::PointingHandCursor);
+        const QString hint = QStringLiteral("点击左侧方框标记为已完成");
+        setToolTip(paperTitle.isEmpty() ? QStringLiteral("%1\n%2").arg(text, hint)
+                                        : QStringLiteral("%1\n%2\n%3").arg(paperTitle, text, hint));
+        setAttribute(Qt::WA_TransparentForMouseEvents, false);
+    }
 
     QFont f = font();
     f.setPixelSize(kCapsuleFontPx);
@@ -127,8 +141,13 @@ void TodoCapsule::paintEvent(QPaintEvent *)
     p.setPen(QPen(QColor(m_hover ? kColorAccent : kColorBorder), 1.2));
     p.drawPath(path);
 
-    // 左侧状态图标：已完成显示绿色对勾，未完成显示空方框
+    // 左侧状态图标：已完成显示绿色对勾，未完成显示空方框；鼠标悬停时高亮，提示可点击切换完成
     const QPointF c(kCapsuleIconCx, height() / 2.0);
+    if (m_iconHover) {
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(47, 125, 91, 38));
+        p.drawEllipse(c, kCapsuleIconR + 5.0, kCapsuleIconR + 5.0);
+    }
     if (m_done) {
         p.setPen(Qt::NoPen);
         p.setBrush(QColor(kColorAccent));
@@ -139,8 +158,8 @@ void TodoCapsule::paintEvent(QPaintEvent *)
         p.drawLine(QPointF(c.x() - 5.0, c.y() + 0.4), QPointF(c.x() - 1.2, c.y() + 4.0));
         p.drawLine(QPointF(c.x() - 1.2, c.y() + 4.0), QPointF(c.x() + 5.4, c.y() - 3.8));
     } else {
-        p.setPen(QPen(QColor("#b9b09c"), 2.0));
-        p.setBrush(QColor(kColorPaperLight));
+        p.setPen(QPen(QColor(m_iconHover ? kColorAccent : "#b9b09c"), 2.0));
+        p.setBrush(QColor(m_iconHover ? "#e8f2ec" : kColorPaperLight));
         p.drawRoundedRect(QRectF(c.x() - 10.0, c.y() - 10.0, 20.0, 20.0), 6.0, 6.0);
     }
 
@@ -158,23 +177,46 @@ void TodoCapsule::paintEvent(QPaintEvent *)
 
 void TodoCapsule::enterEvent(QEvent *)
 {
+    if (m_done)
+        return;
     m_hover = true;
     update();
-    if (m_board)
-        m_board->onCapsuleHoverEnter(m_itemId);
 }
 
 void TodoCapsule::leaveEvent(QEvent *)
 {
     m_hover = false;
+    m_iconHover = false;
     update();
-    if (m_board)
-        m_board->onCapsuleHoverLeave(m_itemId);
+}
+
+void TodoCapsule::mouseMoveEvent(QMouseEvent *event)
+{
+    if (m_done) {
+        QWidget::mouseMoveEvent(event);
+        return;
+    }
+    const bool overIcon = iconHitRect().contains(event->pos());
+    if (overIcon != m_iconHover) {
+        m_iconHover = overIcon;
+        update();
+    }
+    QWidget::mouseMoveEvent(event);
 }
 
 void TodoCapsule::mousePressEvent(QMouseEvent *event)
 {
+    if (m_done) {
+        event->ignore();
+        return;
+    }
     if (event->button() == Qt::LeftButton && m_board) {
+        if (iconHitRect().contains(event->pos())) {
+            // 点击左侧方框直接切换完成状态，不打开编辑窗口
+            m_board->setItemDoneById(m_itemId, true);
+            event->accept();
+            return;
+        }
         m_board->showEditor(m_paperId, m_itemId);
         event->accept();
         return;
@@ -184,8 +226,8 @@ void TodoCapsule::mousePressEvent(QMouseEvent *event)
 
 void TodoCapsule::contextMenuEvent(QContextMenuEvent *event)
 {
-    if (!m_board) {
-        QWidget::contextMenuEvent(event);
+    if (m_done || !m_board) {
+        event->ignore();
         return;
     }
     QMenu menu;
@@ -210,9 +252,9 @@ void TodoCapsule::contextMenuEvent(QContextMenuEvent *event)
         m_board->removeItemById(m_itemId);
 }
 
-// ===================== TodoPreviewCard =====================
+// ===================== TodoAddCapsule =====================
 
-TodoPreviewCard::TodoPreviewCard(TodoBoard *board, QWidget *parent)
+TodoAddCapsule::TodoAddCapsule(TodoBoard *board, QWidget *parent)
     : QWidget(parent), m_board(board)
 {
     setWindowFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint
@@ -220,114 +262,161 @@ TodoPreviewCard::TodoPreviewCard(TodoBoard *board, QWidget *parent)
     setAttribute(Qt::WA_TranslucentBackground);
     setAttribute(Qt::WA_ShowWithoutActivating);
     setAttribute(Qt::WA_QuitOnClose, false);
-    setFixedWidth(kPreviewWidth);
-
-    QVBoxLayout *root = new QVBoxLayout(this);
-    root->setContentsMargins(14, 12, 14, 10);
-    root->setSpacing(6);
-
-    QHBoxLayout *head = new QHBoxLayout();
-    head->setSpacing(8);
-    m_titleLabel = new QLabel(this);
-    m_titleLabel->setStyleSheet(QStringLiteral("font-size: 16px; font-weight: 700; color: %1; background: transparent;").arg(kColorInk));
-    m_countLabel = new QLabel(this);
-    m_countLabel->setStyleSheet(QStringLiteral("font-size: 13px; color: %1; background: transparent;").arg(kColorMuted));
-    head->addWidget(m_titleLabel, 1);
-    head->addWidget(m_countLabel, 0, Qt::AlignRight | Qt::AlignVCenter);
-    root->addLayout(head);
-
-    m_list = new QListWidget(this);
-    m_list->setFrameShape(QFrame::NoFrame);
-    m_list->setSelectionMode(QAbstractItemView::NoSelection);
-    m_list->setFocusPolicy(Qt::NoFocus);
-    m_list->setWordWrap(true);
-    m_list->setUniformItemSizes(false);
-    m_list->setResizeMode(QListView::Adjust);
-    m_list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    m_list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
-    m_list->setStyleSheet(QStringLiteral(
-        "QListWidget { background: transparent; border: none; outline: 0; }"
-        "QListWidget::item { padding: 1px 0; border-radius: 6px; }"
-        "QListWidget::indicator { width: 18px; height: 18px; border: 2px solid #b9b09c; border-radius: 5px; background: #fffdf8; }"
-        "QListWidget::indicator:hover { border-color: #2f7d5b; }"
-        "QListWidget::indicator:checked { background: #2f7d5b; border-color: #2f7d5b; }"));
-    m_list->viewport()->installEventFilter(this);
-    connect(m_list, &QListWidget::itemChanged, this, &TodoPreviewCard::onItemChanged);
-    root->addWidget(m_list);
-
-    m_footerLabel = new QLabel(QStringLiteral("点击卡片展开清单 · 可拖动编辑窗口"), this);
-    m_footerLabel->setAlignment(Qt::AlignCenter);
-    m_footerLabel->setStyleSheet(QStringLiteral("font-size: 12px; color: #a8a091; background: transparent;"));
-    root->addWidget(m_footerLabel);
+    setCursor(Qt::PointingHandCursor);
+    setToolTip(QStringLiteral("点击快捷添加一条待办"));
+    setFixedSize(kAddCapsuleWidth, kCapsuleHeight);
 }
 
-void TodoPreviewCard::updateHeader(const TodoPaper &paper)
+void TodoAddCapsule::paintEvent(QPaintEvent *)
 {
-    int done = 0;
-    int total = 0;
-    for (const TodoItem &it : paper.items) {
-        if (it.text.trimmed().isEmpty())
-            continue;
-        ++total;
-        if (it.done)
-            ++done;
-    }
-    m_titleLabel->setText(TodoBoard::displayTitle(paper));
-    m_countLabel->setText(total > 0 ? QStringLiteral("已完成 %1 / %2").arg(done).arg(total) : QString());
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    const QRectF r = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+    QPainterPath path;
+    path.addRoundedRect(r, kCapsuleHeight / 2.0, kCapsuleHeight / 2.0);
+    p.fillPath(path, QColor(m_hover ? kColorPaperLight : kColorPaper));
+    QPen border(QColor(m_hover ? kColorAccent : kColorBorder), 1.2);
+    if (!m_hover)
+        border.setStyle(Qt::DashLine);
+    p.setPen(border);
+    p.drawPath(path);
+
+    // 左侧圆形加号
+    const QPointF c(kCapsuleIconCx, height() / 2.0);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(kColorAccent));
+    p.drawEllipse(c, kCapsuleIconR, kCapsuleIconR);
+    QPen plus(Qt::white, 2.4);
+    plus.setCapStyle(Qt::RoundCap);
+    p.setPen(plus);
+    p.drawLine(QPointF(c.x() - 5.0, c.y()), QPointF(c.x() + 5.0, c.y()));
+    p.drawLine(QPointF(c.x(), c.y() - 5.0), QPointF(c.x(), c.y() + 5.0));
+
+    QFont f = font();
+    f.setPixelSize(20);
+    f.setWeight(QFont::DemiBold);
+    p.setFont(f);
+    p.setPen(QColor(kColorAccent));
+    p.drawText(QRect(kCapsuleTextLeft, 0, width() - kCapsuleTextLeft - 16, height()),
+               Qt::AlignVCenter | Qt::AlignLeft, QStringLiteral("添加待办"));
 }
 
-void TodoPreviewCard::setItem(const TodoPaper &paper, const QString &itemId)
+void TodoAddCapsule::enterEvent(QEvent *)
 {
-    m_paperId = paper.id;
-    m_itemId = itemId;
-    m_updating = true;
-
-    updateHeader(paper);
-
-    m_list->clear();
-    const TodoItem *target = nullptr;
-    for (const TodoItem &it : paper.items) {
-        if (it.id == itemId) {
-            target = &it;
-            break;
-        }
-    }
-    if (target) {
-        QFont f = font();
-        f.setPixelSize(15);
-        f.setStrikeOut(target->done);
-        QListWidgetItem *item = new QListWidgetItem(target->text, m_list);
-        item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable);
-        item->setCheckState(target->done ? Qt::Checked : Qt::Unchecked);
-        item->setFont(f);
-        item->setForeground(target->done ? QColor(kColorMuted) : QColor(kColorInk));
-        item->setSizeHint(QSize(0, todoItemHeight(target->text, f, kPreviewWidth - 14 * 2 - 18 - 14)));
-    }
-
-    int content = 0;
-    for (int i = 0; i < m_list->count(); ++i)
-        content += m_list->item(i)->sizeHint().height() + 4;
-    const int listH = qBound(34, content + 4, 220);
-    m_list->setFixedHeight(listH);
-
-    m_updating = false;
-    adjustSize();
+    m_hover = true;
     update();
 }
 
-void TodoPreviewCard::onItemChanged(QListWidgetItem *item)
+void TodoAddCapsule::leaveEvent(QEvent *)
 {
-    if (m_updating || !item || !m_board || m_itemId.isEmpty())
-        return;
-    const bool done = (item->checkState() == Qt::Checked);
-    QFont f = item->font();
-    f.setStrikeOut(done);
-    item->setFont(f);
-    item->setForeground(done ? QColor(kColorMuted) : QColor(kColorInk));
-    m_board->setItemDoneById(m_itemId, done, QStringLiteral("preview"));
+    m_hover = false;
+    update();
 }
 
-void TodoPreviewCard::paintEvent(QPaintEvent *)
+void TodoAddCapsule::mousePressEvent(QMouseEvent *event)
+{
+    if (event->button() == Qt::LeftButton && m_board) {
+        m_board->toggleQuickAdd();
+        event->accept();
+        return;
+    }
+    QWidget::mousePressEvent(event);
+}
+
+void TodoAddCapsule::contextMenuEvent(QContextMenuEvent *event)
+{
+    if (!m_board) {
+        QWidget::contextMenuEvent(event);
+        return;
+    }
+    QMenu menu;
+    menu.setStyleSheet(QStringLiteral(
+        "QMenu { background: #fffdf8; border: 1px solid #ded5c2; border-radius: 8px; padding: 4px; color: #3b3a36; }"
+        "QMenu::item { padding: 6px 18px 6px 12px; border-radius: 5px; }"
+        "QMenu::item:selected { background: #efe9db; }"
+        "QMenu::separator { height: 1px; background: #e8e1d1; margin: 4px 8px; }"));
+    QAction *addAct = menu.addAction(QStringLiteral("➕ 快捷添加待办"));
+    QAction *openAct = menu.addAction(QStringLiteral("📝 打开待办清单"));
+    QAction *newAct = menu.addAction(QStringLiteral("🆕 新建待办清单"));
+    QAction *chosen = menu.exec(event->globalPos());
+    if (chosen == addAct) {
+        m_board->openQuickAdd();
+    } else if (chosen == openAct) {
+        const QString pid = m_board->quickAddPaperId();
+        if (!pid.isEmpty())
+            m_board->showEditor(pid);
+    } else if (chosen == newAct) {
+        const QString id = m_board->createPaper();
+        m_board->showEditor(id);
+    }
+}
+
+// ===================== TodoQuickAddCard =====================
+
+TodoQuickAddCard::TodoQuickAddCard(TodoBoard *board, QWidget *parent)
+    : QWidget(parent), m_board(board)
+{
+    // Popup：点击卡片外部自动关闭，回车保存后保持打开便于连续添加
+    setWindowFlags(Qt::Popup | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
+    setAttribute(Qt::WA_TranslucentBackground);
+    setAttribute(Qt::WA_QuitOnClose, false);
+    setFixedWidth(kQuickAddWidth);
+
+    QVBoxLayout *root = new QVBoxLayout(this);
+    root->setContentsMargins(14, 12, 14, 10);
+    root->setSpacing(8);
+
+    QHBoxLayout *head = new QHBoxLayout();
+    head->setSpacing(8);
+    m_titleLabel = new QLabel(QStringLiteral("快捷添加待办"), this);
+    m_titleLabel->setStyleSheet(QStringLiteral("font-size: 14px; font-weight: 700; color: %1; background: transparent;").arg(kColorInk));
+    m_targetLabel = new QLabel(this);
+    m_targetLabel->setStyleSheet(QStringLiteral("font-size: 12px; color: %1; background: transparent;").arg(kColorMuted));
+    head->addWidget(m_titleLabel);
+    head->addWidget(m_targetLabel, 1, Qt::AlignRight | Qt::AlignVCenter);
+    root->addLayout(head);
+
+    m_edit = new QLineEdit(this);
+    m_edit->setPlaceholderText(QStringLiteral("输入待办内容，回车保存"));
+    m_edit->setMinimumHeight(36);
+    m_edit->setStyleSheet(QStringLiteral(
+        "QLineEdit { background: #fffdf8; border: 1px solid #ded5c2; border-radius: 8px; padding: 4px 10px; font-size: 15px; color: %1; selection-background-color: #cfe6da; }"
+        "QLineEdit:focus { border-color: %2; }").arg(kColorInk, kColorAccent));
+    connect(m_edit, &QLineEdit::returnPressed, this, &TodoQuickAddCard::submit);
+    root->addWidget(m_edit);
+
+    m_hintLabel = new QLabel(QStringLiteral("回车保存并可连续添加 · Esc 或点击空白处关闭"), this);
+    m_hintLabel->setStyleSheet(QStringLiteral("font-size: 12px; color: #a8a091; background: transparent;"));
+    root->addWidget(m_hintLabel);
+}
+
+void TodoQuickAddCard::openFor(const QString &paperTitle)
+{
+    m_targetLabel->setText(paperTitle.isEmpty() ? QString()
+                                                : QStringLiteral("添加到：%1").arg(paperTitle));
+    m_edit->clear();
+    adjustSize();
+}
+
+void TodoQuickAddCard::focusInput()
+{
+    m_edit->setFocus();
+}
+
+void TodoQuickAddCard::submit()
+{
+    const QString text = m_edit->text().trimmed();
+    if (text.isEmpty()) {
+        hide();
+        return;
+    }
+    if (m_board)
+        m_board->submitQuickAdd(text);
+    m_edit->clear();
+    m_edit->setFocus();
+}
+
+void TodoQuickAddCard::paintEvent(QPaintEvent *)
 {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
@@ -339,39 +428,14 @@ void TodoPreviewCard::paintEvent(QPaintEvent *)
     p.drawPath(path);
 }
 
-void TodoPreviewCard::enterEvent(QEvent *)
+void TodoQuickAddCard::keyPressEvent(QKeyEvent *event)
 {
-    if (m_board)
-        m_board->onPreviewHoverEnter();
-}
-
-void TodoPreviewCard::leaveEvent(QEvent *)
-{
-    if (m_board)
-        m_board->onPreviewHoverLeave();
-}
-
-void TodoPreviewCard::mousePressEvent(QMouseEvent *event)
-{
-    if (event->button() == Qt::LeftButton && m_board && !m_paperId.isEmpty()) {
-        m_board->showEditor(m_paperId, m_itemId);
+    if (event->key() == Qt::Key_Escape) {
+        hide();
         event->accept();
         return;
     }
-    QWidget::mousePressEvent(event);
-}
-
-bool TodoPreviewCard::eventFilter(QObject *watched, QEvent *event)
-{
-    if (m_list && watched == m_list->viewport() && event->type() == QEvent::MouseButtonRelease) {
-        QMouseEvent *me = static_cast<QMouseEvent *>(event);
-        if (me->button() == Qt::LeftButton && !m_list->indexAt(me->pos()).isValid()) {
-            if (m_board && !m_paperId.isEmpty())
-                m_board->showEditor(m_paperId, m_itemId);
-            return true;
-        }
-    }
-    return QWidget::eventFilter(watched, event);
+    QWidget::keyPressEvent(event);
 }
 
 // ===================== TodoPaperWindow =====================
@@ -728,16 +792,11 @@ bool TodoPaperWindow::eventFilter(QObject *watched, QEvent *event)
 
 TodoBoard::TodoBoard(QObject *parent) : QObject(parent)
 {
-    m_preview = new TodoPreviewCard(this, nullptr);
-    m_preview->hide();
+    m_addCapsule = new TodoAddCapsule(this);
 
     m_saveTimer.setSingleShot(true);
     m_saveTimer.setInterval(400);
     connect(&m_saveTimer, &QTimer::timeout, this, &TodoBoard::saveNow);
-
-    m_previewHideTimer.setSingleShot(true);
-    m_previewHideTimer.setInterval(220);
-    connect(&m_previewHideTimer, &QTimer::timeout, this, &TodoBoard::onPreviewHideTimeout);
 
     // 跨天后把“昨天完成”的待办从右侧隐藏
     m_lastDay = QDate::currentDate();
@@ -749,8 +808,6 @@ TodoBoard::TodoBoard(QObject *parent) : QObject(parent)
         m_lastDay = today;
         syncCapsules();
         layoutCapsules();
-        if (!m_previewItemId.isEmpty())
-            updatePreview();
         emit papersChanged();
     });
     m_dayTimer.start();
@@ -785,10 +842,15 @@ TodoBoard::~TodoBoard()
             delete w;
         }
     }
-    if (m_preview) {
-        m_preview->hide();
-        delete m_preview;
-        m_preview = nullptr;
+    if (m_addCapsule) {
+        m_addCapsule->hide();
+        delete m_addCapsule;
+        m_addCapsule = nullptr;
+    }
+    if (m_quickAdd) {
+        m_quickAdd->hide();
+        delete m_quickAdd;
+        m_quickAdd = nullptr;
     }
 }
 
@@ -1001,52 +1063,46 @@ void TodoBoard::layoutCapsules()
     }
     QList<TodoCapsule *> visibleCaps = activeCaps;
     visibleCaps.append(doneCaps);
-    if (visibleCaps.isEmpty())
-        return;
 
     const int h = kCapsuleHeight;
     const int n = visibleCaps.size();
+    const int addH = m_addCapsule ? m_addCapsule->height() : h;
     const int availH = qMax(h, bottom - top);
+
+    // 顶部固定显示“添加待办”入口胶囊，待办胶囊依次排在它下方，互不遮挡
     int gap = kCapsuleGap;
-    if (n > 1 && n * h + (n - 1) * gap > availH)
-        gap = qMax(2, (availH - n * h) / (n - 1));
+    if (n > 0 && addH + n * h + n * gap > availH)
+        gap = qMax(2, (availH - addH - n * h) / n);
 
     int y = top;
+    if (m_addCapsule) {
+        const int w = m_addCapsule->width();
+        const int x = avail.right() - w - 4;
+        m_addCapsule->move(x, y);
+        if (!m_addCapsule->isVisible())
+            m_addCapsule->show();
+        m_addCapsule->raise();
+        y += addH + gap;
+    }
+    const int capsBottom = bottom - h; // 待办胶囊最底部可用的位置
     for (TodoCapsule *cap : visibleCaps) {
         const int w = cap->width();
         const int x = avail.right() - w - 4;
-        int yy = y;
-        if (yy + h > bottom)
-            yy = qMax(top, bottom - h);
+        int yy = qMin(y, qMax(top, capsBottom));
         cap->move(x, yy);
         if (!cap->isVisible())
             cap->show();
         cap->raise();
-        y += h + gap;
+        y = yy + h + gap;
     }
 }
 
 void TodoBoard::afterMutation(const QString &paperId, const QString &source)
 {
+    Q_UNUSED(source);
     scheduleSave();
     syncCapsules();
     layoutCapsules();
-
-    // 刷新悬停预览卡片
-    if (!m_previewItemId.isEmpty() && m_preview) {
-        QString pid;
-        if (!findItem(m_previewItemId, &pid) || pid != paperId) {
-            hidePreviewNow();
-        } else if (const TodoPaper *p = findPaper(pid)) {
-            if (source == QLatin1String("preview")) {
-                m_preview->updateHeader(*p);
-            } else {
-                m_preview->setItem(*p, m_previewItemId);
-                if (m_preview->isVisible())
-                    positionPreview(m_previewItemId);
-            }
-        }
-    }
 
     for (auto it = m_windows.begin(); it != m_windows.end(); ++it) {
         if (it.key() == paperId && it.value() && it.value()->isVisible())
@@ -1084,11 +1140,6 @@ void TodoBoard::deletePaper(const QString &id)
         w->hide();
         w->deleteLater();
     }
-    if (!m_previewItemId.isEmpty()) {
-        QString previewPaper;
-        if (!findItem(m_previewItemId, &previewPaper) || previewPaper == id)
-            hidePreviewNow();
-    }
 
     syncCapsules();
     layoutCapsules();
@@ -1111,11 +1162,6 @@ void TodoBoard::setCapsuleVisible(const QString &id, bool visible)
     if (!p || p->capsuleVisible == visible)
         return;
     p->capsuleVisible = visible;
-    if (!visible && !m_previewItemId.isEmpty()) {
-        QString pid;
-        if (findItem(m_previewItemId, &pid) && pid == id)
-            hidePreviewNow();
-    }
     layoutCapsules();
     scheduleSave();
     emit papersChanged();
@@ -1190,7 +1236,7 @@ void TodoBoard::showEditor(const QString &id, const QString &focusItemId)
     TodoPaper *p = findPaper(id);
     if (!p)
         return;
-    hidePreviewNow();
+    hideQuickAdd();
 
     TodoPaperWindow *w = m_windows.value(id, nullptr);
     if (!w) {
@@ -1247,98 +1293,76 @@ void TodoBoard::setEditorPosition(const QString &id, int x, int y)
     scheduleSave();
 }
 
-void TodoBoard::onCapsuleHoverEnter(const QString &itemId)
+QString TodoBoard::quickAddPaperId() const
 {
-    if (!m_preview)
-        return;
-    m_previewHideTimer.stop();
-    if (m_previewItemId != itemId) {
-        m_previewItemId = itemId;
-        updatePreview();
+    // 优先追加到当前在桌面显示胶囊的清单，其次任意一张已有清单
+    for (const TodoPaper &p : m_papers) {
+        if (p.capsuleVisible)
+            return p.id;
     }
-    if (!m_preview->isVisible()) {
-        positionPreview(itemId);
-        m_preview->show();
-    }
-    m_preview->raise();
+    if (!m_papers.isEmpty())
+        return m_papers.first().id;
+    return QString();
 }
 
-void TodoBoard::onCapsuleHoverLeave(const QString &)
+void TodoBoard::toggleQuickAdd()
 {
-    if (m_preview && m_preview->isVisible())
-        m_previewHideTimer.start(220);
+    if (m_quickAdd && m_quickAdd->isVisible())
+        hideQuickAdd();
+    else
+        openQuickAdd();
 }
 
-void TodoBoard::onPreviewHoverEnter()
+void TodoBoard::openQuickAdd()
 {
-    m_previewHideTimer.stop();
-}
-
-void TodoBoard::onPreviewHoverLeave()
-{
-    if (m_preview && m_preview->isVisible())
-        m_previewHideTimer.start(220);
-}
-
-void TodoBoard::onPreviewHideTimeout()
-{
-    if (!m_preview || !m_preview->isVisible())
-        return;
-    if (m_preview->underMouse()) {
-        m_previewHideTimer.start(180);
-        return;
-    }
-    if (TodoCapsule *cap = m_capsules.value(m_previewItemId, nullptr)) {
-        if (cap->isVisible() && cap->underMouse()) {
-            m_previewHideTimer.start(180);
-            return;
-        }
-    }
-    hidePreviewNow();
-}
-
-void TodoBoard::updatePreview()
-{
-    if (m_previewItemId.isEmpty() || !m_preview)
-        return;
-    QString pid;
-    if (!findItem(m_previewItemId, &pid)) {
-        hidePreviewNow();
-        return;
-    }
+    QString pid = quickAddPaperId();
+    if (pid.isEmpty())
+        pid = createPaper(QStringLiteral("待办清单"));
     const TodoPaper *p = findPaper(pid);
-    if (!p) {
-        hidePreviewNow();
+    if (!p)
         return;
-    }
-    m_preview->setItem(*p, m_previewItemId);
-    if (m_preview->isVisible())
-        positionPreview(m_previewItemId);
-}
 
-void TodoBoard::positionPreview(const QString &itemId)
-{
-    if (!m_preview)
-        return;
-    TodoCapsule *cap = m_capsules.value(itemId, nullptr);
-    if (!cap)
-        return;
+    if (!m_quickAdd)
+        m_quickAdd = new TodoQuickAddCard(this);
+    m_quickAdd->openFor(displayTitle(*p));
+
+    // 紧贴“添加待办”入口胶囊左侧弹出
     const QRect avail = primaryAvail();
-    const int w = m_preview->width();
-    const int h = m_preview->height();
-    int x = cap->x() - w - 8;
-    if (x < avail.left() + 8)
-        x = avail.left() + 8;
-    int y = qBound(avail.top() + 8, cap->y(), qMax(avail.top() + 8, avail.bottom() - h - 8));
-    m_preview->move(x, y);
+    const int w = m_quickAdd->width();
+    const int h = m_quickAdd->height();
+    int x = avail.right() - 4 - w - 8;
+    int y = avail.top() + kCapsuleTopMargin;
+    if (m_addCapsule) {
+        x = m_addCapsule->x() - w - 8;
+        y = m_addCapsule->y();
+    }
+    x = qMax(avail.left() + 8, x);
+    y = qBound(avail.top() + 8, y, qMax(avail.top() + 8, avail.bottom() - h - 8));
+    m_quickAdd->move(x, y);
+    m_quickAdd->show();
+    m_quickAdd->raise();
+    m_quickAdd->activateWindow();
+    m_quickAdd->focusInput();
 }
 
-void TodoBoard::hidePreviewNow()
+void TodoBoard::hideQuickAdd()
 {
-    m_previewHideTimer.stop();
-    m_previewItemId.clear();
-    if (m_preview)
-        m_preview->hide();
+    if (m_quickAdd && m_quickAdd->isVisible())
+        m_quickAdd->hide();
+}
+
+void TodoBoard::submitQuickAdd(const QString &text)
+{
+    const QString t = text.trimmed();
+    if (t.isEmpty())
+        return;
+    QString pid = quickAddPaperId();
+    if (pid.isEmpty())
+        pid = createPaper(QStringLiteral("待办清单"));
+    TodoPaper *p = findPaper(pid);
+    if (!p)
+        return;
+    insertItem(pid, p->items.size(), t);
 }
 
 // ===================== TodoPageWidget =====================
@@ -1356,9 +1380,11 @@ TodoPageWidget::TodoPageWidget(TodoBoard *board, QWidget *parent)
 
     QLabel *desc = new QLabel(
         QStringLiteral("每条待办都会在屏幕右侧生成一个贴边胶囊并始终置顶，直接显示待办内容，无需点开查看；"
-                       "鼠标悬停胶囊弹出预览卡片，可直接勾选完成；今天完成的待办会自动沉到底部并淡化，"
-                       "过了当天（第二天起）自动从右侧隐藏，仍保留在清单里可随时取消完成。点击胶囊或预览卡片打开所在清单的编辑窗口，"
+                       "直接点击胶囊最左侧的方框即可标记完成，点击胶囊其他位置打开所在清单的编辑窗口。"
+                       "今天完成的待办会变成半透明胶囊并自动沉到底部，不再响应鼠标点击（点击会穿透到下层），需要恢复未完成时在清单编辑窗口或待办管理页里取消勾选；"
+                       "过了当天（第二天起）自动从右侧隐藏，仍保留在清单里可随时取消完成；"
                        "窗口按住顶部或卡片空白处可自由拖动，位置会自动记住。"
+                       "屏幕右侧最上方始终显示“添加待办”入口胶囊，点击即可快捷输入并回车保存，没有待办时也能随时记录。"
                        "勾选下方列表可控制某张清单是否在桌面显示胶囊。"), this);
     desc->setWordWrap(true);
     desc->setStyleSheet(QStringLiteral("color: #6e6e73; font-size: 13px;"));
