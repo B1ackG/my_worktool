@@ -117,6 +117,11 @@ const char *toneTextColor(AppStyle::Tone tone)
 
 namespace AppStyle {
 
+QColor textColor(Tone tone)
+{
+    return QColor(QString::fromLatin1(toneTextColor(tone)));
+}
+
 QColor accent()
 {
     return QColor(QString::fromLatin1(kAccent));

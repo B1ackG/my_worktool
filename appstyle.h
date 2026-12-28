@@ -53,6 +53,7 @@ void danger(QWidget *w);
 // 只改文字颜色（状态标签用）
 void setTextTone(QWidget *w, Tone tone, bool bold = true);
 
+QColor textColor(Tone tone);
 QColor accent();
 QString styleSheet();
 

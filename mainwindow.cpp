@@ -117,6 +117,7 @@ constexpr int kWaveChannelColumnCount = 2;
 enum GitGoalCol {
     GitGoalColTree = 0,
     GitGoalColTitle,
+    GitGoalColState,
     GitGoalColStatus,
     GitGoalColStart,
     GitGoalColPlanEnd,
@@ -216,6 +217,35 @@ public:
         const bool customBg = bg.style() != Qt::NoBrush;
         const bool selected = opt.state.testFlag(QStyle::State_Selected);
 
+        if (index.column() == GitGoalColStatus && index.data(Qt::UserRole).isValid()) {
+            if (customBg && !selected)
+                painter->fillRect(opt.rect, bg);
+            else if (opt.widget)
+                opt.widget->style()->drawPrimitive(QStyle::PE_PanelItemViewItem, &opt, painter, opt.widget);
+            painter->save();
+            painter->setRenderHint(QPainter::Antialiasing);
+            painter->setFont(opt.font);
+            const int gap = AppStyle::scaled(6);
+            const QRect text = opt.rect.adjusted(gap, 0, -gap, 0);
+            const QColor ink = opt.palette.color(selected ? QPalette::HighlightedText : QPalette::Text);
+            painter->setPen(ink);
+            painter->drawText(text, Qt::AlignRight | Qt::AlignVCenter, opt.text);
+            const int width = text.width() - opt.fontMetrics.horizontalAdvance(QStringLiteral("100%")) - gap;
+            if (width > 0) {
+                QRectF track(text.left(), text.center().y() - gap / 2.0, width, gap);
+                QColor base = ink;
+                base.setAlpha(35);
+                painter->setPen(Qt::NoPen);
+                painter->setBrush(base);
+                painter->drawRoundedRect(track, gap / 2.0, gap / 2.0);
+                track.setWidth(width * index.data(Qt::UserRole).toInt() / 100.0);
+                painter->setBrush(selected ? ink : AppStyle::accent());
+                painter->drawRoundedRect(track, gap / 2.0, gap / 2.0);
+            }
+            painter->restore();
+            return;
+        }
+
         // 全局 QTableWidget::item 样式会盖掉 setBackground()，匹配行要自己铺色。
         if (customBg && !selected) {
             painter->fillRect(opt.rect, bg);
@@ -282,6 +312,24 @@ QString gitGoalIdFromRow(const QTableWidget *table, int row)
     return item ? item->data(Qt::UserRole).toString() : QString();
 }
 
+// 同级目标：有子目标的排在没有子目标的前面，相对顺序保持不变。
+void gitGoalIdsWithChildrenFirst(QStringList &ids, const QHash<QString, QStringList> &childrenByParent)
+{
+    QStringList withChildren;
+    QStringList without;
+    withChildren.reserve(ids.size());
+    without.reserve(ids.size());
+    for (const QString &id : ids) {
+        if (childrenByParent.value(id).isEmpty()) {
+            without.append(id);
+        } else {
+            withChildren.append(id);
+        }
+    }
+    ids = withChildren;
+    ids.append(without);
+}
+
 void applyGitGoalCompletedStyle(QTableWidgetItem *item, bool completed)
 {
     if (!item || !completed) {
@@ -314,12 +362,15 @@ void configureGitGoalsTable(QTableWidget *table)
     header->setMinimumSectionSize(AppStyle::scaled(24));
     header->setSectionResizeMode(GitGoalColTree, QHeaderView::Fixed);
     header->setSectionResizeMode(GitGoalColTitle, QHeaderView::Stretch);
+    header->setSectionResizeMode(GitGoalColState, QHeaderView::Fixed);
+    table->setColumnWidth(GitGoalColState, AppStyle::scaled(84));
     header->setSectionResizeMode(GitGoalColStatus, QHeaderView::Fixed);
     header->setSectionResizeMode(GitGoalColStart, QHeaderView::Interactive);
     header->setSectionResizeMode(GitGoalColPlanEnd, QHeaderView::Interactive);
     header->setSectionResizeMode(GitGoalColActual, QHeaderView::Interactive);
     header->setSectionResizeMode(GitGoalColBranch, QHeaderView::Interactive);
-    header->setSectionResizeMode(GitGoalColRemark, QHeaderView::Stretch);
+    header->setSectionResizeMode(GitGoalColRemark, QHeaderView::Interactive);
+    table->setColumnWidth(GitGoalColRemark, AppStyle::scaled(160));
     table->setColumnWidth(GitGoalColTree, AppStyle::scaled(28));
     table->setColumnWidth(GitGoalColStatus, AppStyle::scaled(120));
     if (table->columnWidth(GitGoalColStart) < AppStyle::scaled(90))
@@ -329,7 +380,7 @@ void configureGitGoalsTable(QTableWidget *table)
     if (table->columnWidth(GitGoalColActual) < AppStyle::scaled(80))
         table->setColumnWidth(GitGoalColActual, AppStyle::scaled(92));
     if (table->columnWidth(GitGoalColBranch) < AppStyle::scaled(90)) {
-        table->setColumnWidth(GitGoalColBranch, AppStyle::scaled(110));
+        table->setColumnWidth(GitGoalColBranch, AppStyle::scaled(200));
     }
 }
 
@@ -1479,7 +1530,7 @@ void MainWindow::updateScaledMetrics(qreal scale)
 
     if (tblGitGoals) {
         configureGitGoalsTable(tblGitGoals);
-        tblGitGoals->verticalHeader()->setDefaultSectionSize(rowHeight);
+        tblGitGoals->verticalHeader()->setDefaultSectionSize((std::max)(rowHeight, AppStyle::scaled(34)));
     }
 }
 
@@ -1790,8 +1841,9 @@ void MainWindow::createWidgets()
 
     tblGitGoals = new QTableWidget();
     tblGitGoals->setColumnCount(GitGoalColCount);
+    tblGitGoals->setColumnWidth(GitGoalColBranch, AppStyle::scaled(210));
     tblGitGoals->setHorizontalHeaderLabels(
-        QStringList() << QString() << QStringLiteral("目标") << QStringLiteral("进度")
+        QStringList() << QString() << QStringLiteral("目标") << QStringLiteral("状态") << QStringLiteral("进度 / 难度")
                       << QStringLiteral("开始") << QStringLiteral("计划结束")
                       << QStringLiteral("完成") << QStringLiteral("分支") << QStringLiteral("备注"));
     if (QTableWidgetItem *statusHeader = tblGitGoals->horizontalHeaderItem(GitGoalColStatus)) {
@@ -1807,7 +1859,7 @@ void MainWindow::createWidgets()
     tblGitGoals->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
     tblGitGoals->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     tblGitGoals->verticalHeader()->setVisible(false);
-    tblGitGoals->verticalHeader()->setDefaultSectionSize(AppStyle::scaled(28));
+    tblGitGoals->verticalHeader()->setDefaultSectionSize(AppStyle::scaled(34));
     tblGitGoals->setMinimumHeight(AppStyle::scaled(70));
     tblGitGoals->setMinimumWidth(0);
     tblGitGoals->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
@@ -2345,13 +2397,57 @@ QWidget* MainWindow::createGitPage()
     grpRepo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 
     // 2. 工作目标
-    QGroupBox *grpGoals = new QGroupBox(QStringLiteral("工作目标（按当前仓库目录分开保存）"));
-    grpGoals->setToolTip(QStringLiteral("双击编辑；右键添加、开始、删除或复制"));
-    grpGoals->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-    QVBoxLayout *layGoals = new QVBoxLayout();
+    auto *grpGoals = new QGroupBox(QStringLiteral("工作目标"));
+    grpGoals->setToolTip(QStringLiteral("目标按仓库保存。双击编辑，右键复制、删除或切换分支。"));
+    auto *layGoals = new QVBoxLayout(grpGoals);
     layGoals->setContentsMargins(0, 0, 0, 0);
+    auto *tools = new QHBoxLayout();
+    auto *add = new QPushButton(QStringLiteral("＋ 新建目标"));
+    AppStyle::primary(add);
+    gitGoalAddChild = new QPushButton(QStringLiteral("添加子目标"));
+    gitGoalStart = new QPushButton(QStringLiteral("开始"));
+    AppStyle::tint(gitGoalStart, AppStyle::Green);
+    gitGoalEdit = new QPushButton(QStringLiteral("编辑"));
+    gitGoalSearch = new QLineEdit();
+    gitGoalSearch->setPlaceholderText(QStringLiteral("搜索目标、分支或备注"));
+    gitGoalSearch->setClearButtonEnabled(true);
+    gitGoalFilter = new QComboBox();
+    NoWheelFilter::install(gitGoalFilter);
+    gitGoalFilter->addItems({QStringLiteral("全部状态"), QStringLiteral("未开始"),
+                             QStringLiteral("进行中"), QStringLiteral("已逾期"), QStringLiteral("已完成")});
+    auto *details = new QCheckBox(QStringLiteral("详细列"));
+    details->setToolTip(QStringLiteral("显示开始日期、实际完成日期和备注"));
+    tools->addWidget(add);
+    tools->addWidget(gitGoalAddChild);
+    tools->addWidget(gitGoalStart);
+    tools->addWidget(gitGoalEdit);
+    tools->addSpacing(AppStyle::scaled(12));
+    tools->addWidget(gitGoalSearch, 1);
+    tools->addWidget(gitGoalFilter);
+    tools->addWidget(details);
+    layGoals->addLayout(tools);
     layGoals->addWidget(tblGitGoals, 1);
-    grpGoals->setLayout(layGoals);
+    gitGoalEmpty = new QLabel();
+    gitGoalEmpty->setAlignment(Qt::AlignCenter);
+    AppStyle::setTextTone(gitGoalEmpty, AppStyle::Gray, false);
+    layGoals->addWidget(gitGoalEmpty, 1);
+
+    auto showDetails = [this](bool visible) {
+        for (int col : {GitGoalColStart, GitGoalColActual, GitGoalColRemark})
+            tblGitGoals->setColumnHidden(col, !visible);
+    };
+    showDetails(false);
+    connect(details, &QCheckBox::toggled, this, showDetails);
+    connect(add, &QPushButton::clicked, this, &MainWindow::onGitGoalAddClicked);
+    connect(gitGoalAddChild, &QPushButton::clicked, this, [this]() {
+        addGitGoal(gitGoalIdFromRow(tblGitGoals, tblGitGoals->currentRow()));
+    });
+    connect(gitGoalEdit, &QPushButton::clicked, this, &MainWindow::onGitGoalEditClicked);
+    connect(gitGoalStart, &QPushButton::clicked, this, &MainWindow::onGitGoalStartClicked);
+    connect(tblGitGoals, &QTableWidget::itemSelectionChanged, this, &MainWindow::updateGitGoalActions);
+    connect(gitGoalSearch, &QLineEdit::textChanged, this, &MainWindow::filterGitGoals);
+    connect(gitGoalFilter, &QComboBox::currentTextChanged, this, &MainWindow::filterGitGoals);
+    filterGitGoals();
 
     // 3. Git 操作：按用途分段的标签页，当前分支常驻在标签栏右侧，
     //    避免所有按钮纵向叠成一长条后被压扁。
@@ -2621,10 +2717,12 @@ QWidget* MainWindow::createGitPage()
     gitSplitter->addWidget(grpLog);
     gitSplitter->setStretchFactor(0, 0);
     gitSplitter->setStretchFactor(1, 3);
-    gitSplitter->setStretchFactor(2, 0);
+    // 操作区同样参与拉伸：窗口最大化时界面整体等比放大（字号/内边距最多 1.25 倍），
+    // 这里若保持 0，操作区仍停在初始高度，「提交」「监控」标签页会被压出纵向滚动条。
+    gitSplitter->setStretchFactor(2, 2);
     gitSplitter->setStretchFactor(3, 2);
-    gitSplitter->setSizes({AppStyle::scaled(136), AppStyle::scaled(200),
-                           AppStyle::scaled(232), AppStyle::scaled(220)});
+    gitSplitter->setSizes({AppStyle::scaled(136), AppStyle::scaled(250),
+                           AppStyle::scaled(232), AppStyle::scaled(170)});
 
     pageLayout->addWidget(gitSplitter, 1);
 
@@ -12507,7 +12605,7 @@ QString MainWindow::buildDailyReportContent(QString *errorOut, bool showUiWarnin
     const QString mainGoalId = gitRepoMainGoalId();
     if (!mainPath.isEmpty() && QDir(mainPath).exists() && isGitRepository(mainPath)) {
         QList<GitWorkGoal> goals = loadGitGoals(mainPath);
-        syncGoalDifficultyFromDiffLines(mainPath, goals);
+        syncGoalDifficultyFromDiffLines(mainPath, resolveGitMainBranch(mainPath), goals);
 
         const GitWorkGoal *root = nullptr;
         if (!mainGoalId.isEmpty()) {
@@ -12530,7 +12628,7 @@ QString MainWindow::buildDailyReportContent(QString *errorOut, bool showUiWarnin
         }
 
         if (root) {
-            const GitRootProgressInfo progress = calcRootGoalProgress(mainPath, *root, goals);
+            const GitRootProgressInfo progress = calcRootGoalProgress(*root, goals);
             finalContent = root->title + QLatin1Char('\n') + commitsPart
                            + QStringLiteral("\n\n完成度：%1%").arg(qRound(progress.totalPercent));
         } else if (rootGoals.size() > 1) {
@@ -15029,19 +15127,27 @@ void MainWindow::refreshGitRepoMetaTable() {
 
         const QList<GitWorkGoal> goals = loadGitGoals(absPath);
         const QString repoName = gitRepoDisplayName(absPath);
+        QList<const GitWorkGoal *> rootsWithChildren;
+        QList<const GitWorkGoal *> rootsWithout;
         for (const GitWorkGoal &g : goals) {
             if (!g.parentId.isEmpty() || g.id.isEmpty() || g.title.isEmpty())
                 continue;
-
+            if (gitGoalHasChildren(g.id, goals))
+                rootsWithChildren.append(&g);
+            else
+                rootsWithout.append(&g);
+        }
+        const QList<const GitWorkGoal *> orderedRoots = rootsWithChildren + rootsWithout;
+        for (const GitWorkGoal *g : orderedRoots) {
             const QString text = repoName.isEmpty()
-                ? g.title
-                : QStringLiteral("%1 · %2").arg(repoName, g.title);
+                ? g->title
+                : QStringLiteral("%1 · %2").arg(repoName, g->title);
             cmbGitRepoMain->addItem(text);
             const int idx = cmbGitRepoMain->count() - 1;
             cmbGitRepoMain->setItemData(idx, absPath, Qt::UserRole);
-            cmbGitRepoMain->setItemData(idx, g.id, Qt::UserRole + 1);
+            cmbGitRepoMain->setItemData(idx, g->id, Qt::UserRole + 1);
             cmbGitRepoMain->setItemData(idx, absPath, Qt::ToolTipRole);
-            if (!mainGoalId.isEmpty() && g.id == mainGoalId)
+            if (!mainGoalId.isEmpty() && g->id == mainGoalId)
                 selectIndex = idx;
         }
     }
@@ -15221,18 +15327,8 @@ int MainWindow::gitBranchDiffLineCountVsMain(const QString &repoDir, const QStri
     return total;
 }
 
-int MainWindow::gitGoalActualDiffLines(const QString &repoDir, const GitWorkGoal &goal) const {
-    if (goal.branchName.isEmpty()) {
-        return 0;
-    }
-    const QString mainBranch = resolveGitMainBranch(repoDir);
-    if (mainBranch.isEmpty()) {
-        return 0;
-    }
-    return gitBranchDiffLineCountVsMain(repoDir, goal.branchName, mainBranch);
-}
-
-bool MainWindow::syncGoalDifficultyFromDiffLines(const QString &repoDir, QList<GitWorkGoal> &goals) {
+bool MainWindow::syncGoalDifficultyFromDiffLines(const QString &repoDir, const QString &mainBranch,
+                                                   QList<GitWorkGoal> &goals) {
     if (repoDir.isEmpty()) {
         return false;
     }
@@ -15243,8 +15339,8 @@ bool MainWindow::syncGoalDifficultyFromDiffLines(const QString &repoDir, QList<G
             continue;
         }
         const int presetStars = qMax(1, g.difficulty);
-        const int actualLines = gitGoalActualDiffLines(repoDir, g);
-        const int actualStars = gitLinesToStarCount(actualLines);
+        g.diffLines = gitBranchDiffLineCountVsMain(repoDir, g.branchName, mainBranch);
+        const int actualStars = gitLinesToStarCount(g.diffLines);
         if (actualStars > presetStars) {
             const int raised = qMin(actualStars, kGitGoalMaxAutoStars);
             if (raised > presetStars) {
@@ -15356,7 +15452,7 @@ bool MainWindow::isGitSubGoalCompleted(const GitWorkGoal &goal) const {
     return !goal.actualDate.trimmed().isEmpty();
 }
 
-GitRootProgressInfo MainWindow::calcRootGoalProgress(const QString &repoDir, const GitWorkGoal &root,
+GitRootProgressInfo MainWindow::calcRootGoalProgress(const GitWorkGoal &root,
                                                      const QList<GitWorkGoal> &goals) const {
     GitRootProgressInfo info;
 
@@ -15407,7 +15503,7 @@ GitRootProgressInfo MainWindow::calcRootGoalProgress(const QString &repoDir, con
             }
 
             const double presetStars = static_cast<double>(qMax(1, sub->difficulty));
-            const int actualLines = repoDir.isEmpty() ? 0 : gitGoalActualDiffLines(repoDir, *sub);
+            const int actualLines = sub->diffLines;
             const double actualStars = gitLinesToStarWeight(actualLines);
             const double effectiveExpected = qMax(presetStars, actualStars);
             const bool completed = isGitSubGoalCompleted(*sub);
@@ -15522,20 +15618,67 @@ QString MainWindow::gitGoalTitleById(const QList<GitWorkGoal> &goals, const QStr
     return QString();
 }
 
-bool MainWindow::isGitGoalHiddenByCollapse(const GitWorkGoal &goal, const QList<GitWorkGoal> &allGoals,
-                                           const QSet<QString> &collapsedIds) const {
-    QString parentId = goal.parentId;
-    while (!parentId.isEmpty()) {
-        if (collapsedIds.contains(parentId)) {
-            return true;
+void MainWindow::updateGitGoalActions()
+{
+    const int row = tblGitGoals->currentRow();
+    const bool selected = row >= 0 && !tblGitGoals->isRowHidden(row)
+                          && tblGitGoals->selectionModel()->isRowSelected(row, QModelIndex());
+    gitGoalAddChild->setEnabled(selected);
+    gitGoalEdit->setEnabled(selected);
+    gitGoalStart->setEnabled(selected && !tblGitGoals->item(row, GitGoalColState)->data(Qt::UserRole).toBool());
+}
+
+void MainWindow::filterGitGoals()
+{
+    const QString query = gitGoalSearch->text().trimmed();
+    const bool byState = gitGoalFilter->currentIndex() > 0;
+    const bool filtering = byState || !query.isEmpty();
+    const auto &collapsed = gitGoalCollapsedIdsForRepo(cmbGitDir->currentText().trimmed());
+    const int count = tblGitGoals->rowCount();
+    QVector<bool> visible(count, false);
+    int collapsedDepth = -1;
+    int matches = 0;
+    // Rows are in preorder. Keep the ancestor path for every search hit.
+    QVector<int> parents;
+    for (int row = 0; row < count; ++row) {
+        const auto *title = tblGitGoals->item(row, GitGoalColTitle);
+        const int depth = title->data(GitGoalTitleDelegate::kDepthRole).toInt();
+        if (depth <= collapsedDepth)
+            collapsedDepth = -1;
+        const bool folded = !filtering && collapsed.contains(gitGoalIdFromRow(tblGitGoals, row));
+        if (auto *toggle = qobject_cast<QPushButton *>(tblGitGoals->cellWidget(row, GitGoalColTree))) {
+            toggle->setText(folded ? QStringLiteral("▶") : QStringLiteral("▼"));
+            toggle->setEnabled(!filtering);
+            toggle->setToolTip(filtering ? QStringLiteral("筛选时自动展开上级目标")
+                                         : (folded ? QStringLiteral("展开子目标") : QStringLiteral("折叠子目标")));
         }
-        const GitWorkGoal *parent = gitGoalById(allGoals, parentId);
-        if (!parent) {
-            break;
+        parents.resize(depth);
+        const bool hit = (!byState || tblGitGoals->item(row, GitGoalColState)->text() == gitGoalFilter->currentText())
+                         && (query.isEmpty() || title->text().contains(query, Qt::CaseInsensitive)
+                             || tblGitGoals->item(row, GitGoalColBranch)->text().contains(query, Qt::CaseInsensitive)
+                             || tblGitGoals->item(row, GitGoalColRemark)->text().contains(query, Qt::CaseInsensitive));
+        if (hit && collapsedDepth < 0) {
+            ++matches;
+            visible[row] = true;
+            if (filtering) {
+                for (int parent : qAsConst(parents))
+                    visible[parent] = true;
+            }
         }
-        parentId = parent->parentId;
+        parents.append(row);
+        if (folded && collapsedDepth < 0)
+            collapsedDepth = depth;
     }
-    return false;
+    const int current = tblGitGoals->currentRow();
+    if (current >= 0 && !visible.at(current))
+        tblGitGoals->setCurrentCell(-1, -1);
+    for (int row = 0; row < count; ++row)
+        tblGitGoals->setRowHidden(row, !visible.at(row));
+    gitGoalEmpty->setText(count ? QStringLiteral("没有匹配的目标，请调整搜索词或状态")
+                                : QStringLiteral("当前仓库还没有工作目标，点击「新建目标」开始规划"));
+    gitGoalEmpty->setVisible(matches == 0);
+    tblGitGoals->setVisible(matches > 0);
+    updateGitGoalActions();
 }
 
 QSet<QString> &MainWindow::gitGoalCollapsedIdsForRepo(const QString &repoDir) {
@@ -15543,9 +15686,9 @@ QSet<QString> &MainWindow::gitGoalCollapsedIdsForRepo(const QString &repoDir) {
     return gitGoalCollapsedByRepo[key];
 }
 
-void MainWindow::appendGitGoalTableRow(const QString &repoDir, const GitWorkGoal &g,
+void MainWindow::appendGitGoalTableRow(const QString &mainBranch, const GitWorkGoal &g,
                                         const QList<GitWorkGoal> &allGoals, int depth,
-                                        bool hasChildren, bool childrenCollapsed) {
+                                        bool hasChildren) {
     const int row = tblGitGoals->rowCount();
     tblGitGoals->insertRow(row);
 
@@ -15553,22 +15696,14 @@ void MainWindow::appendGitGoalTableRow(const QString &repoDir, const GitWorkGoal
     const bool completed = isGitSubGoalCompleted(g);
     const Qt::Alignment dateAlign = Qt::AlignVCenter | Qt::AlignCenter;
 
-    QWidget *treeLeadCell = new QWidget();
-    QHBoxLayout *treeLeadLayout = new QHBoxLayout(treeLeadCell);
-    treeLeadLayout->setContentsMargins(0, 0, 0, 0);
-    treeLeadLayout->setSpacing(0);
-
+    tblGitGoals->setItem(row, GitGoalColTree, makeGitGoalItem(QString(), completed));
     if (hasChildren) {
-        QPushButton *btnToggle = new QPushButton(childrenCollapsed ? QStringLiteral("▶")
-                                                                   : QStringLiteral("▼"));
-        btnToggle->setFixedSize(AppStyle::scaled(22), AppStyle::scaled(22));
+        auto *btnToggle = new QPushButton();
+        btnToggle->setMinimumSize(0, 0);
+        btnToggle->setStyleSheet(QStringLiteral("QPushButton { padding: 0; border: none; background: transparent; }"));
         btnToggle->setFlat(true);
         btnToggle->setCursor(Qt::PointingHandCursor);
         btnToggle->setFocusPolicy(Qt::NoFocus);
-        btnToggle->setStyleSheet(QStringLiteral(
-            "QPushButton { border: none; background: transparent; color: #6e6e73; }"));
-        btnToggle->setToolTip(childrenCollapsed ? QStringLiteral("展开子目标")
-                                                : QStringLiteral("折叠子目标"));
         const QString goalId = g.id;
         connect(btnToggle, &QPushButton::clicked, this, [this, goalId]() {
             const QString repoDir = cmbGitDir->currentText().trimmed();
@@ -15578,16 +15713,19 @@ void MainWindow::appendGitGoalTableRow(const QString &repoDir, const GitWorkGoal
             } else {
                 collapsed.insert(goalId);
             }
-            refreshGitGoalsTable();
+            filterGitGoals();
         });
-        treeLeadLayout->addWidget(btnToggle, 0, Qt::AlignCenter);
+        tblGitGoals->setCellWidget(row, GitGoalColTree, btnToggle);
         installGitGoalCellContextMenuForwarder(btnToggle);
     }
-    tblGitGoals->setItem(row, GitGoalColTree, makeGitGoalItem(QString(), completed));
-    tblGitGoals->setCellWidget(row, GitGoalColTree, treeLeadCell);
-    installGitGoalCellContextMenuForwarder(treeLeadCell);
 
     QTableWidgetItem *titleItem = makeGitGoalItem(g.title, completed);
+    titleItem->setToolTip(g.title);
+    if (isRoot) {
+        QFont font = titleItem->font();
+        font.setBold(true);
+        titleItem->setFont(font);
+    }
     titleItem->setData(Qt::UserRole, g.id);
     titleItem->setData(GitGoalTitleDelegate::kDepthRole, depth);
     if (depth > 0) {
@@ -15598,14 +15736,30 @@ void MainWindow::appendGitGoalTableRow(const QString &repoDir, const GitWorkGoal
     }
     tblGitGoals->setItem(row, GitGoalColTitle, titleItem);
 
+    const QDate deadline = QDate::fromString(g.endDate, Qt::ISODate);
+    const bool overdue = !completed && deadline.isValid() && deadline < QDate::currentDate();
+    QString state = QStringLiteral("未开始");
+    AppStyle::Tone tone = AppStyle::Gray;
+    if (completed) {
+        state = QStringLiteral("已完成");
+        tone = AppStyle::Green;
+    } else if (overdue) {
+        state = QStringLiteral("已逾期");
+        tone = AppStyle::Orange;
+    } else if (g.started) {
+        state = QStringLiteral("进行中");
+        tone = AppStyle::Blue;
+    }
+    auto *stateItem = makeGitGoalItem(state, false, Qt::AlignCenter);
+    stateItem->setData(Qt::UserRole, completed);
+    stateItem->setForeground(AppStyle::textColor(tone));
+    tblGitGoals->setItem(row, GitGoalColState, stateItem);
+
     if (isRoot) {
-        const GitRootProgressInfo progress = calcRootGoalProgress(repoDir, g, allGoals);
-        QProgressBar *bar = new QProgressBar();
-        bar->setRange(0, 100);
-        bar->setValue(qRound(progress.totalPercent));
-        bar->setFormat(QStringLiteral("%p%"));
-        bar->setFixedHeight(AppStyle::scaled(16));
-        bar->setTextVisible(true);
+        const GitRootProgressInfo progress = calcRootGoalProgress(g, allGoals);
+        const int percent = qRound(progress.totalPercent);
+        auto *progressItem = makeGitGoalItem(QStringLiteral("%1%").arg(percent), false, Qt::AlignRight | Qt::AlignVCenter);
+        progressItem->setData(Qt::UserRole, percent);
         QString tip = QStringLiteral("综合进度 %1%\n时间进度 %2%")
                           .arg(QString::number(progress.totalPercent, 'f', 1))
                           .arg(QString::number(progress.timePercent, 'f', 1));
@@ -15621,21 +15775,16 @@ void MainWindow::appendGitGoalTableRow(const QString &repoDir, const GitWorkGoal
         } else {
             tip += QStringLiteral("\n无子任务，进度仅按时间计算");
         }
-        bar->setToolTip(tip);
-        tblGitGoals->setItem(row, GitGoalColStatus, makeGitGoalItem(QString(), completed));
-        tblGitGoals->setCellWidget(row, GitGoalColStatus, bar);
-        installGitGoalCellContextMenuForwarder(bar);
+        progressItem->setToolTip(tip);
+        tblGitGoals->setItem(row, GitGoalColStatus, progressItem);
     } else {
-        const bool childHasChildren = gitGoalHasChildren(g.id, allGoals);
+        const bool childHasChildren = hasChildren;
         const int starCount = childHasChildren ? gitGoalDisplayDifficulty(g, allGoals)
                                                : qMax(1, g.difficulty);
-        const int actualDiffLines = (!childHasChildren && !repoDir.isEmpty())
-                                        ? gitGoalActualDiffLines(repoDir, g)
-                                        : 0;
-        const QString mainBranch = repoDir.isEmpty() ? QString() : resolveGitMainBranch(repoDir);
+        const int actualDiffLines = g.diffLines;
         QTableWidgetItem *diffItem = makeGitGoalItem(formatDifficultyStars(starCount), completed,
                                                      Qt::AlignVCenter | Qt::AlignLeft);
-        diffItem->setData(Qt::DecorationRole, gitDifficultyStarPixmap(starCount, 14));
+        diffItem->setData(Qt::DecorationRole, gitDifficultyStarPixmap(1, 14));
         if (childHasChildren) {
             diffItem->setToolTip(QStringLiteral("由下级子目标星级相加，合计 %1 星").arg(starCount));
         } else {
@@ -15666,13 +15815,8 @@ void MainWindow::appendGitGoalTableRow(const QString &repoDir, const GitWorkGoal
 
     const QString endDisplay = g.endDate.isEmpty() ? QStringLiteral("—") : g.endDate;
     QTableWidgetItem *endItem = makeGitGoalItem(endDisplay, completed, dateAlign);
-    if (!completed && !g.endDate.isEmpty()) {
-        const QDate end = QDate::fromString(g.endDate, QStringLiteral("yyyy-MM-dd"));
-        if (end.isValid() && QDate::currentDate() > end) {
-            endItem->setForeground(QBrush(QColor(QStringLiteral("#d9480f"))));
-            endItem->setToolTip(QStringLiteral("已超过计划结束日期"));
-        }
-    }
+    if (overdue)
+        endItem->setToolTip(QStringLiteral("已超过计划结束日期"));
     tblGitGoals->setItem(row, GitGoalColPlanEnd, endItem);
 
     const QString actual = g.actualDate.isEmpty() ? QStringLiteral("—") : g.actualDate;
@@ -15782,7 +15926,7 @@ void MainWindow::applyGitGoalRowBranchHighlight(int row, GitGoalBranchHighlight 
     if (QTableWidgetItem *branchItem = tblGitGoals->item(row, GitGoalColBranch)) {
         const QString branchText = branchItem->text();
         if (branchText != QStringLiteral("—")) {
-            branchItem->setToolTip(hasBg ? branchText + tipSuffix : QString());
+            branchItem->setToolTip(branchText + tipSuffix);
         }
     }
 }
@@ -15818,18 +15962,17 @@ void MainWindow::refreshGitGoalsTable() {
 
     const QString repoDir = cmbGitDir ? cmbGitDir->currentText().trimmed() : QString();
     QList<GitWorkGoal> goals = loadGitGoals(repoDir);
-    if (!repoDir.isEmpty() && QDir(repoDir).exists()) {
+    QString mainBranch;
+    if (!goals.isEmpty() && !repoDir.isEmpty() && QDir(repoDir).exists()) {
+        mainBranch = resolveGitMainBranch(repoDir);
         bool changed = syncParentStartDatesFromLeaves(goals);
-        if (syncGoalDifficultyFromDiffLines(repoDir, goals)) {
+        if (syncGoalDifficultyFromDiffLines(repoDir, mainBranch, goals)) {
             changed = true;
         }
         if (changed) {
             saveGitGoals(repoDir, goals);
         }
     }
-    const QSet<QString> collapsedIds = repoDir.isEmpty() ? QSet<QString>()
-                                                         : gitGoalCollapsedIdsForRepo(repoDir);
-
     QHash<QString, QStringList> childrenByParent;
     QStringList rootIds;
     for (const GitWorkGoal &g : goals) {
@@ -15838,6 +15981,10 @@ void MainWindow::refreshGitGoalsTable() {
             rootIds.append(g.id);
         }
     }
+    gitGoalIdsWithChildrenFirst(rootIds, childrenByParent);
+    for (auto &childIds : childrenByParent) {
+        gitGoalIdsWithChildrenFirst(childIds, childrenByParent);
+    }
 
     const QSignalBlocker blocker(tblGitGoals);
     tblGitGoals->setRowCount(0);
@@ -15845,14 +15992,13 @@ void MainWindow::refreshGitGoalsTable() {
     std::function<void(const QString &, int)> visitGoal;
     visitGoal = [&](const QString &goalId, int depth) {
         const GitWorkGoal *g = gitGoalById(goals, goalId);
-        if (!g || isGitGoalHiddenByCollapse(*g, goals, collapsedIds)) {
+        if (!g) {
             return;
         }
 
         const QStringList children = childrenByParent.value(goalId);
         const bool hasChildren = !children.isEmpty();
-        const bool childrenCollapsed = collapsedIds.contains(goalId);
-        appendGitGoalTableRow(repoDir, *g, goals, depth, hasChildren, childrenCollapsed);
+        appendGitGoalTableRow(mainBranch, *g, goals, depth, hasChildren);
 
         for (const QString &childId : children) {
             visitGoal(childId, depth + 1);
@@ -15871,6 +16017,7 @@ void MainWindow::refreshGitGoalsTable() {
             }
         }
     }
+    filterGitGoals();
     if (tblGitGoals->verticalScrollBar()) {
         tblGitGoals->verticalScrollBar()->setValue(oldScroll);
     }
@@ -16571,7 +16718,7 @@ bool MainWindow::editGitWorkGoalDialog(GitWorkGoal &goal, const QList<GitWorkGoa
     QComboBox *cmbParent = new QComboBox();
     NoWheelFilter::install(cmbParent);
     cmbParent->setMaxVisibleItems(20);
-    cmbParent->addItem(QStringLiteral("(无)"), QString());
+    cmbParent->addItem(QStringLiteral("无（作为根目标）"), QString());
 
     QSet<QString> excludedIds;
     if (!excludeGoalId.isEmpty()) {
@@ -16595,6 +16742,10 @@ bool MainWindow::editGitWorkGoalDialog(GitWorkGoal &goal, const QList<GitWorkGoa
         } else {
             childrenByParent[g.parentId].append(g.id);
         }
+    }
+    gitGoalIdsWithChildrenFirst(rootIds, childrenByParent);
+    for (auto &childIds : childrenByParent) {
+        gitGoalIdsWithChildrenFirst(childIds, childrenByParent);
     }
 
     auto ancestorPathText = [&](const GitWorkGoal &node) -> QString {
@@ -16663,13 +16814,8 @@ bool MainWindow::editGitWorkGoalDialog(GitWorkGoal &goal, const QList<GitWorkGoa
         if (pIdx >= 0) cmbParent->setCurrentIndex(pIdx);
     }
 
-    QLabel *lblPlanHint = new QLabel(
-        QStringLiteral("无父目标时需填写计划开始与计划结束，列表显示综合进度条；子目标 1 星 = %1 行 +/− 变更，"
-                       "未完成时按分支相对主分支的行数折算星级计进度，超出预设时自动抬升星级（最高 %2 星），完成后以实际星级计权。")
-            .arg(kGitGoalLinesPerStar)
-            .arg(kGitGoalMaxAutoStars));
-    lblPlanHint->setWordWrap(true);
-    lblPlanHint->setStyleSheet(QStringLiteral("color: #555; font-size: 11px;"));
+    auto *lblPlanHint = new QLabel();
+    AppStyle::setTextTone(lblPlanHint, AppStyle::Gray, false);
 
     QDateEdit *dateStart = new QDateEdit(QDate::currentDate());
     dateStart->setCalendarPopup(true);
@@ -16704,14 +16850,15 @@ bool MainWindow::editGitWorkGoalDialog(GitWorkGoal &goal, const QList<GitWorkGoa
     spinDifficulty->setValue(initialStars);
     spinDifficulty->setSuffix(QStringLiteral(" 星"));
     QLabel *lblDifficultyStars = new QLabel();
-    lblDifficultyStars->setPixmap(gitDifficultyStarPixmap(initialStars, 16));
+    lblDifficultyStars->setPixmap(gitDifficultyStarPixmap((std::min)(initialStars, 10), 16));
     lblDifficultyStars->setToolTip(formatDifficultyStars(initialStars));
+    layDifficulty->addWidget(new QLabel(QStringLiteral("预计难度")));
     layDifficulty->addWidget(spinDifficulty);
     layDifficulty->addWidget(lblDifficultyStars);
     layDifficulty->addStretch();
     connect(spinDifficulty, QOverload<int>::of(&QSpinBox::valueChanged), &dlg,
             [lblDifficultyStars, this](int v) {
-                lblDifficultyStars->setPixmap(gitDifficultyStarPixmap(v, 16));
+                lblDifficultyStars->setPixmap(gitDifficultyStarPixmap((std::min)(v, 10), 16));
                 lblDifficultyStars->setToolTip(formatDifficultyStars(v));
             });
 
@@ -16719,7 +16866,7 @@ bool MainWindow::editGitWorkGoalDialog(GitWorkGoal &goal, const QList<GitWorkGoa
     txtRemark->setPlaceholderText(QStringLiteral("可选：记录需求链接、问题现象、验收标准等"));
     txtRemark->setMaximumHeight(100);
 
-    QCheckBox *chkActual = new QCheckBox(QStringLiteral("已填写实际完成日期"));
+    QCheckBox *chkActual = new QCheckBox(QStringLiteral("标记为已完成"));
     QDateEdit *dateActual = new QDateEdit(QDate::currentDate());
     dateActual->setCalendarPopup(true);
     dateActual->setDisplayFormat(QStringLiteral("yyyy-MM-dd"));
@@ -16744,6 +16891,8 @@ bool MainWindow::editGitWorkGoalDialog(GitWorkGoal &goal, const QList<GitWorkGoa
 
     auto updatePlanFieldsVisibility = [&]() {
         const bool isRoot = cmbParent->currentData().toString().isEmpty();
+        lblPlanHint->setText(isRoot ? QStringLiteral("根目标按时间和子目标完成情况计算进度")
+                                    : QStringLiteral("子目标继承上级截止日期，每 %1 行代码变更计 1 星").arg(kGitGoalLinesPerStar));
         rowStart->setVisible(isRoot);
         rowEnd->setVisible(isRoot);
         rowDifficulty->setVisible(!isRoot);
@@ -16771,50 +16920,52 @@ bool MainWindow::editGitWorkGoalDialog(GitWorkGoal &goal, const QList<GitWorkGoa
     form->addRow(rowStart);
     form->addRow(rowEnd);
     form->addRow(lblChildPlanEnd);
-    form->addRow(QStringLiteral("预计星级 (%1行/星):").arg(kGitGoalLinesPerStar), rowDifficulty);
+    form->addRow(rowDifficulty);
     form->addRow(QStringLiteral("备注:"), txtRemark);
     form->addRow(chkActual);
     form->addRow(QStringLiteral("实际完成:"), dateActual);
 
     QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("保存"));
+    buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
+    AppStyle::primary(buttons->button(QDialogButtonBox::Ok));
+    auto *error = new QLabel();
+    AppStyle::setTextTone(error, AppStyle::Red, false);
+    error->hide();
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, [&]() {
+        const QString parentId = cmbParent->currentData().toString();
+        const auto *parent = gitGoalById(allGoals, parentId);
+        if (txtTitle->text().trimmed().isEmpty()) {
+            error->setText(QStringLiteral("请填写目标名称"));
+            txtTitle->setFocus();
+        } else if (parentId.isEmpty() && dateEnd->date() < dateStart->date()) {
+            error->setText(QStringLiteral("计划结束日期不能早于开始日期"));
+            dateEnd->setFocus();
+        } else if (!parentId.isEmpty() && (!parent || parent->endDate.isEmpty() || excludedIds.contains(parentId))) {
+            error->setText(QStringLiteral("请选择已设置计划结束日期的有效父目标"));
+            cmbParent->setFocus();
+        } else {
+            dlg.accept();
+            return;
+        }
+        error->show();
+    });
     connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
 
     QVBoxLayout *layout = new QVBoxLayout(&dlg);
     layout->addLayout(form);
+    layout->addWidget(error);
     layout->addWidget(buttons);
 
     if (dlg.exec() != QDialog::Accepted) return false;
 
-    const QString title = txtTitle->text().trimmed();
-    if (title.isEmpty()) {
-        QMessageBox::warning(this, QStringLiteral("工作目标"), QStringLiteral("请填写目标名称。"));
-        return false;
-    }
-
     const QString parentId = cmbParent->currentData().toString();
-    if (!parentId.isEmpty() && excludedIds.contains(parentId)) {
-        QMessageBox::warning(this, QStringLiteral("工作目标"),
-                             QStringLiteral("不能将目标自身或其下级设为父目标。"));
-        return false;
-    }
-
-    const bool isRoot = parentId.isEmpty();
-    if (isRoot) {
-        if (dateEnd->date() < dateStart->date()) {
-            QMessageBox::warning(this, QStringLiteral("工作目标"), QStringLiteral("计划结束日期不能早于计划开始日期。"));
-            return false;
-        }
+    if (parentId.isEmpty()) {
         goal.startDate = dateStart->date().toString(QStringLiteral("yyyy-MM-dd"));
         goal.endDate = dateEnd->date().toString(QStringLiteral("yyyy-MM-dd"));
         goal.difficulty = 0;
     } else {
         const GitWorkGoal *parent = gitGoalById(allGoals, parentId);
-        if (!parent || parent->endDate.isEmpty()) {
-            QMessageBox::warning(this, QStringLiteral("工作目标"),
-                                 QStringLiteral("父目标尚未设置计划结束日期，请先为父目标填写计划结束。"));
-            return false;
-        }
         goal.endDate = parent->endDate;
         goal.difficulty = spinDifficulty->value();
         if (excludeGoalId.isEmpty()) {
@@ -16823,7 +16974,7 @@ bool MainWindow::editGitWorkGoalDialog(GitWorkGoal &goal, const QList<GitWorkGoa
         }
     }
 
-    goal.title = title;
+    goal.title = txtTitle->text().trimmed();
     goal.parentId = parentId;
     goal.remark = txtRemark->toPlainText().trimmed();
     goal.actualDate = chkActual->isChecked() ? dateActual->date().toString(QStringLiteral("yyyy-MM-dd")) : QString();
@@ -16831,6 +16982,10 @@ bool MainWindow::editGitWorkGoalDialog(GitWorkGoal &goal, const QList<GitWorkGoa
 }
 
 void MainWindow::onGitGoalAddClicked() {
+    addGitGoal(QString());
+}
+
+void MainWindow::addGitGoal(const QString &parentId) {
     const QString repoDir = cmbGitDir->currentText().trimmed();
     if (repoDir.isEmpty()) {
         QMessageBox::information(this, QStringLiteral("工作目标"), QStringLiteral("请先选择 Git 仓库目录。"));
@@ -16842,13 +16997,30 @@ void MainWindow::onGitGoalAddClicked() {
     goal.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     goal.started = false;
 
+    goal.parentId = parentId;
+    goal.difficulty = 3;
     if (!editGitWorkGoalDialog(goal, goals)) return;
 
     goals.append(goal);
     syncChildGoalEndDatesFromParents(goals);
     syncParentStartDatesFromLeaves(goals);
     saveGitGoals(repoDir, goals);
+    auto &collapsed = gitGoalCollapsedIdsForRepo(repoDir);
+    const GitWorkGoal *parent = gitGoalById(goals, goal.parentId);
+    for (int i = 0; parent && i < goals.size(); ++i) {
+        collapsed.remove(parent->id);
+        parent = gitGoalById(goals, parent->parentId);
+    }
+    gitGoalSearch->clear();
+    gitGoalFilter->setCurrentIndex(0);
     refreshGitGoalsTable();
+    for (int row = 0; row < tblGitGoals->rowCount(); ++row) {
+        if (gitGoalIdFromRow(tblGitGoals, row) == goal.id) {
+            tblGitGoals->setCurrentCell(row, GitGoalColTitle);
+            tblGitGoals->scrollToItem(tblGitGoals->currentItem());
+            break;
+        }
+    }
     txtGitLog->append(QString("[工作目标] 已添加: %1").arg(goal.title));
 }
 
@@ -17023,19 +17195,11 @@ void MainWindow::copyGitGoalSelection()
             const int left = qMax(range.leftColumn(), static_cast<int>(GitGoalColTitle));
             const int right = qMin(range.rightColumn(), static_cast<int>(GitGoalColRemark));
             for (int col = left; col <= right; ++col) {
-                if (col == GitGoalColTree) {
+                if (col == GitGoalColTree || col == GitGoalColState) {
                     continue;
                 }
-                QString text;
-                if (col == GitGoalColStatus) {
-                    if (auto *bar = qobject_cast<QProgressBar *>(tblGitGoals->cellWidget(row, col))) {
-                        text = QStringLiteral("%1%").arg(bar->value());
-                    }
-                }
-                if (text.isEmpty()) {
-                    const QTableWidgetItem *item = tblGitGoals->item(row, col);
-                    text = item ? item->text() : QString();
-                }
+                const auto *item = tblGitGoals->item(row, col);
+                const QString text = item ? item->text() : QString();
                 cols << text;
             }
             if (!cols.isEmpty()) {
@@ -17083,7 +17247,7 @@ void MainWindow::onGitGoalContextMenu(const QPoint &pos)
     QAction *addAction = menu.addAction(QStringLiteral("添加目标"));
     QAction *deleteAction = menu.addAction(QStringLiteral("删除目标"));
     editAction->setEnabled(hasRow);
-    startAction->setEnabled(hasRow);
+    startAction->setEnabled(hasRow && !tblGitGoals->item(row, GitGoalColState)->data(Qt::UserRole).toBool());
     deleteAction->setEnabled(hasRow);
 
     QAction *switchBranchAction = nullptr;

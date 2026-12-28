@@ -137,6 +137,7 @@ struct GitWorkGoal {
     QString branchName;
     bool started = false;
     QString remark;
+    int diffLines = 0; // 本次刷新统计，不持久化
     int difficulty = 0; // 子任务星级（1 星 = 5000 行 +/− 变更），根目标为 0
 };
 
@@ -536,6 +537,12 @@ private:
     QComboBox *cmbGitRepoMain = nullptr;
     QLineEdit *txtGitRepoAlias = nullptr;
     QTableWidget *tblGitGoals;
+    QLineEdit *gitGoalSearch = nullptr;
+    QComboBox *gitGoalFilter = nullptr;
+    QLabel *gitGoalEmpty = nullptr;
+    QPushButton *gitGoalAddChild = nullptr;
+    QPushButton *gitGoalStart = nullptr;
+    QPushButton *gitGoalEdit = nullptr;
     QLabel *lblGitCurrentBranch;
     QLabel *lblGitMainAheadHint = nullptr;
     QComboBox *cmbGitBranches;
@@ -959,9 +966,9 @@ private:
     int markGoalsCompletedForDeletedBranches(const QString &repoDir);
     void syncChildGoalEndDatesFromParents(QList<GitWorkGoal> &goals);
     bool syncParentStartDatesFromLeaves(QList<GitWorkGoal> &goals);
-    void appendGitGoalTableRow(const QString &repoDir, const GitWorkGoal &g,
+    void appendGitGoalTableRow(const QString &mainBranch, const GitWorkGoal &g,
                                const QList<GitWorkGoal> &allGoals, int depth,
-                               bool hasChildren, bool childrenCollapsed);
+                               bool hasChildren);
     void installGitGoalCellContextMenuForwarder(QWidget *widget);
     void switchGitGoalTargetBranchFromRow(int row);
     void copyGitGoalSelection();
@@ -974,16 +981,16 @@ private:
     GitGoalBranchHighlight gitGoalBranchHighlight(const GitWorkGoal &goal) const;
     void applyGitGoalRowBranchHighlight(int row, GitGoalBranchHighlight highlight);
     void updateGitGoalBranchHighlights();
-    bool isGitGoalHiddenByCollapse(const GitWorkGoal &goal, const QList<GitWorkGoal> &allGoals,
-                                   const QSet<QString> &collapsedIds) const;
+    void filterGitGoals();
+    void addGitGoal(const QString &parentId);
+    void updateGitGoalActions();
     QSet<QString> &gitGoalCollapsedIdsForRepo(const QString &repoDir);
     QString formatDifficultyStars(int starCount) const;
     QPixmap gitDifficultyStarPixmap(int starCount, int starSize = 14) const;
     QDate gitGoalEffectiveStartDate(const GitWorkGoal &goal, const QList<GitWorkGoal> &goals) const;
     int gitBranchDiffLineCountVsMain(const QString &repoDir, const QString &branchRef,
                                      const QString &mainBranch) const;
-    int gitGoalActualDiffLines(const QString &repoDir, const GitWorkGoal &goal) const;
-    bool syncGoalDifficultyFromDiffLines(const QString &repoDir, QList<GitWorkGoal> &goals);
+    bool syncGoalDifficultyFromDiffLines(const QString &repoDir, const QString &mainBranch, QList<GitWorkGoal> &goals);
     void collectGitGoalDescendantIds(const QString &parentId, const QList<GitWorkGoal> &goals,
                                      QStringList &outIds) const;
     void collectGitGoalLeafDescendantIds(const QString &parentId, const QList<GitWorkGoal> &goals,
@@ -991,7 +998,7 @@ private:
     bool gitGoalHasChildren(const QString &goalId, const QList<GitWorkGoal> &goals) const;
     int gitGoalDisplayDifficulty(const GitWorkGoal &goal, const QList<GitWorkGoal> &goals) const;
     bool isGitSubGoalCompleted(const GitWorkGoal &goal) const;
-    GitRootProgressInfo calcRootGoalProgress(const QString &repoDir, const GitWorkGoal &root,
+    GitRootProgressInfo calcRootGoalProgress(const GitWorkGoal &root,
                                              const QList<GitWorkGoal> &goals) const;
     bool isRegisterMapRowEmpty(const QTableWidget *table, int row) const;
     void ensureRegisterMapEditableTailRow(QTableWidget *table);
