@@ -7220,7 +7220,28 @@ bool MainWindow::gitRevExists(const QString &workDir, const QString &rev) const
 
 bool MainWindow::gitRebaseInProgress(const QString &workDir) const
 {
-    return gitRevExists(workDir, QStringLiteral("REBASE_HEAD"));
+    // Git 以 rebase-merge / rebase-apply 目录判定变基进行中。
+    // REBASE_HEAD 在变基结束后可能残留，不能单独当作进行中。
+    if (workDir.trimmed().isEmpty()) {
+        return false;
+    }
+    auto dirExists = [&](const QString &gitPath) {
+        QString out;
+        if (!GitWorktreeRunner::runInRepo(
+                workDir,
+                QStringList() << QStringLiteral("rev-parse") << QStringLiteral("--git-path")
+                              << gitPath,
+                &out, nullptr, 5000)) {
+            return false;
+        }
+        const QString path = out.trimmed();
+        if (path.isEmpty()) {
+            return false;
+        }
+        return QFileInfo(QDir(workDir), path).isDir();
+    };
+    return dirExists(QStringLiteral("rebase-merge"))
+        || dirExists(QStringLiteral("rebase-apply"));
 }
 
 bool MainWindow::gitSequencerInProgress(const QString &workDir, QString *kindOut) const
@@ -7231,7 +7252,7 @@ bool MainWindow::gitSequencerInProgress(const QString &workDir, QString *kindOut
         }
         return true;
     }
-    if (gitRevExists(workDir, QStringLiteral("REBASE_HEAD"))) {
+    if (gitRebaseInProgress(workDir)) {
         if (kindOut) {
             *kindOut = QStringLiteral("rebase");
         }
