@@ -3869,10 +3869,36 @@ bool MainWindow::isSessionEnding() const
     return sessionShutdown || qApp->isSavingSession();
 }
 
+void MainWindow::beginSessionShutdown()
+{
+    // 关机/重启时系统正在结束会话：此时再拉起 git.exe 会初始化失败
+    // (0xc0000142) 并弹出“应用程序无法正常启动”模态框阻塞关机。
+    // 先封住新的 git 启动，再停掉后台定时器并结束还在跑的子进程。
+    PlatformPrefs::setSessionShuttingDown(true);
+
+    const QList<QTimer *> timers = {gitPendingStatusTimer, gitPendingBlinkTimer,
+                                    gitDiffReminderTimer, monitorTimer};
+    for (QTimer *t : timers) {
+        if (t)
+            t->stop();
+    }
+    if (gitNetworkTimeout)
+        gitNetworkTimeout->stop();
+
+    const QList<QProcess *> children = findChildren<QProcess *>();
+    for (QProcess *p : children) {
+        if (p && p->state() != QProcess::NotRunning) {
+            p->kill();
+            p->waitForFinished(200);
+        }
+    }
+}
+
 void MainWindow::onCommitDataRequest(QSessionManager &manager)
 {
     Q_UNUSED(manager);
     sessionShutdown = true;
+    beginSessionShutdown();
     tryAutoSaveDailyReport();
     if (trayIcon)
         trayIcon->hide();
@@ -8140,7 +8166,16 @@ void MainWindow::onGitAutoPushAfterCommitToggled(bool checked)
 
 void MainWindow::onGitPendingStatusBarTick()
 {
+    if (PlatformPrefs::isSessionShuttingDown())
+        return;
     refreshGitPendingStatusBar();
+    // 最多每 5 分钟刷新一次关机自动保存用的日报缓存，避免关机时再拉起 git.exe。
+    if (!PlatformPrefs::isSessionShuttingDown()
+        && (!dailyReportCacheClock.isValid() || dailyReportCacheClock.elapsed() > 5 * 60 * 1000)) {
+        dailyReportCacheClock.restart();
+        QString ignoredError;
+        buildDailyReportContent(&ignoredError, false);
+    }
 }
 
 void MainWindow::onGitPendingBlinkTick()
@@ -8330,7 +8365,7 @@ void MainWindow::showGitPendingOverflowMenu()
 
 void MainWindow::refreshGitPendingStatusBar()
 {
-    if (!lblGitPendingStatus) {
+    if (!lblGitPendingStatus || PlatformPrefs::isSessionShuttingDown()) {
         return;
     }
 
@@ -8628,6 +8663,13 @@ void MainWindow::runGitNetworkCommand(const QStringList &args, int timeoutMs,
                                       const std::function<void(bool ok)> &done,
                                       const QString &workDirOverride)
 {
+    if (PlatformPrefs::isSessionShuttingDown()) {
+        gitNetworkSuppressRetry = false;
+        if (done) {
+            done(false);
+        }
+        return;
+    }
     QString pathError;
     const QString workDir = workDirOverride.trimmed().isEmpty()
                                 ? currentGitWorkDir(&pathError)
@@ -9089,6 +9131,9 @@ int MainWindow::gitBehindCommitCount(const QString &workDir) const
 QList<QPair<QString, QString>> MainWindow::collectGitPendingExitItems() const
 {
     QList<QPair<QString, QString>> items;
+    if (PlatformPrefs::isSessionShuttingDown()) {
+        return items;
+    }
 
     QSettings settings(QStringLiteral("LiChenYang"), QStringLiteral("LinuxHelper"));
     const QStringList history = settings.value(QStringLiteral("GitHistory")).toStringList();
@@ -9599,6 +9644,7 @@ void MainWindow::closeEvent(QCloseEvent *event)
 {
     const bool sessionEnding = isSessionEnding();
     if (sessionEnding) {
+        beginSessionShutdown();
         tryAutoSaveDailyReport();
         if (trayIcon)
             trayIcon->hide();
@@ -10376,6 +10422,9 @@ void MainWindow::onGitAutoDiffReminderToggled(bool checked) {
 
 void MainWindow::onGitAutoDiffReminderTick()
 {
+    if (PlatformPrefs::isSessionShuttingDown()) {
+        return;
+    }
     QStringList repos;
     QSet<QString> seen;
     auto appendRepo = [&](const QString &raw) {
@@ -12668,6 +12717,8 @@ QString MainWindow::buildDailyReportContent(QString *errorOut, bool showUiWarnin
         }
     }
 
+    if (!finalContent.trimmed().isEmpty())
+        cachedDailyReportContent = finalContent;
     return finalContent;
 }
 
@@ -12760,6 +12811,17 @@ bool MainWindow::saveDailyReportToDocs(const QString &content) {
 }
 
 void MainWindow::tryAutoSaveDailyReport() {
+    if (PlatformPrefs::isSessionShuttingDown()) {
+        // 关机/重启阶段不能再拉起 git.exe（会 0xc0000142 弹框阻塞关机），
+        // 直接用运行期间缓存好的日报内容落盘。
+        if (cachedDailyReportContent.trimmed().isEmpty())
+            return;
+        if (saveDailyReportToDocs(cachedDailyReportContent) && txtGitLog) {
+            txtGitLog->append(QStringLiteral("<font color='green'>[日报] 关闭时自动保存完成</font>"));
+        }
+        return;
+    }
+
     QString errorMsg;
     const QString content = buildDailyReportContent(&errorMsg, false);
     if (content.isEmpty()) {
@@ -14388,6 +14450,9 @@ void MainWindow::onMonitorUsageToggled() {
 }
 
 void MainWindow::onMonitorTimer() {
+    if (PlatformPrefs::isSessionShuttingDown()) {
+        return;
+    }
     QString targetIp = cmbScpTargetIp->currentText().trimmed();
     QString password = txtScpPassword->text();
     
@@ -14855,6 +14920,9 @@ void MainWindow::applyGitDiffReminderEnabled(bool enabled) {
 }
 
 void MainWindow::deferredGitRepoInit() {
+    if (PlatformPrefs::isSessionShuttingDown()) {
+        return;
+    }
     const QString repoDir = cmbGitDir->currentText().trimmed();
     if (!repoDir.isEmpty() && QDir(repoDir).exists()) {
         activateGitRepo(repoDir, false);
@@ -14874,6 +14942,12 @@ void MainWindow::deferredGitRepoInit() {
     }
 
     refreshGitPendingStatusBar();
+    // 预热关机自动保存用的日报缓存，之后由状态栏定时器定期刷新。
+    if (!PlatformPrefs::isSessionShuttingDown()) {
+        dailyReportCacheClock.restart();
+        QString ignoredError;
+        buildDailyReportContent(&ignoredError, false);
+    }
 }
 
 void MainWindow::removeGitHistoryPath(const QString &dir) {
@@ -15046,7 +15120,7 @@ bool MainWindow::isGitRepository(const QString &workDir) const {
 
 QStringList MainWindow::fetchTodayCommitSubjects(const QString &workDir) const {
     QStringList todayCommits;
-    if (workDir.trimmed().isEmpty())
+    if (workDir.trimmed().isEmpty() || PlatformPrefs::isSessionShuttingDown())
         return todayCommits;
 
     const QString today = QDate::currentDate().toString(QStringLiteral("yyyy-MM-dd"));

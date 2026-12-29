@@ -377,6 +377,7 @@ private:
     bool promptCloseBehavior(CloseBehavior *chosenOut);
     void onCommitDataRequest(class QSessionManager &manager);
     bool isSessionEnding() const;
+    void beginSessionShutdown();
     void minimizeToTray();
     void restoreFromTray();
     
@@ -397,6 +398,9 @@ private:
     QSystemTrayIcon *trayIcon = nullptr;
     bool forceQuit = false;
     bool sessionShutdown = false;
+    // 运行期间缓存的最新日报内容：关机时不能拉起 git 进程，直接用缓存落盘。
+    QString cachedDailyReportContent;
+    QElapsedTimer dailyReportCacheClock;
     QWidget *centralWidget;
     QHBoxLayout *mainLayout; // Horizontal: Nav + Stack
     QListWidget *navWidget;

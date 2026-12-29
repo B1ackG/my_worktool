@@ -137,6 +137,8 @@ bool shouldSkipReferenceScan(const QString &relPath)
 
 QString runGitCapture(const QString &repoDir, const QStringList &args, int timeoutMs = 30000)
 {
+    if (PlatformPrefs::isSessionShuttingDown())
+        return {};
     QProcess process;
     process.setWorkingDirectory(repoDir);
     process.start(PlatformPrefs::gitBinary(), args);
@@ -193,6 +195,11 @@ bool runGitPathspec(const QString &repoDir, const QStringList &args, const QStri
     }
     if (normalized.isEmpty())
         return true;
+    if (PlatformPrefs::isSessionShuttingDown()) {
+        if (error)
+            *error = QStringLiteral("会话正在结束，已取消 git 操作");
+        return false;
+    }
 
     QProcess process;
     process.setWorkingDirectory(repoDir);
@@ -350,7 +357,7 @@ QHash<QString, QString> GitStageGuard::ignoredPathReasons(const QString &repoDir
                                                           const QStringList &paths)
 {
     QHash<QString, QString> result;
-    if (repoDir.trimmed().isEmpty() || paths.isEmpty())
+    if (repoDir.trimmed().isEmpty() || paths.isEmpty() || PlatformPrefs::isSessionShuttingDown())
         return result;
 
     QByteArray stdinData;
@@ -652,6 +659,11 @@ QHash<QString, QString> GitStageGuard::referencedAssets(const QString &repoDir)
 QVector<GitStageEntry> GitStageGuard::collectPending(const QString &repoDir, QString *error)
 {
     QVector<GitStageEntry> entries;
+    if (PlatformPrefs::isSessionShuttingDown()) {
+        if (error)
+            *error = QStringLiteral("会话正在结束，已跳过 git 检查");
+        return entries;
+    }
     if (repoDir.trimmed().isEmpty()) {
         if (error)
             *error = QStringLiteral("仓库目录为空");
@@ -958,7 +970,7 @@ QStringList GitStageGuard::suggestIgnorePatterns(const QStringList &paths, bool 
 QStringList GitStageGuard::trackedIgnoredPaths(const QString &repoDir)
 {
     QStringList result;
-    if (repoDir.trimmed().isEmpty())
+    if (repoDir.trimmed().isEmpty() || PlatformPrefs::isSessionShuttingDown())
         return result;
 
     QProcess ls;

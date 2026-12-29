@@ -55,6 +55,12 @@ bool GitWorktreeRunner::finishProcess(QProcess &process, int timeoutMs)
 bool GitWorktreeRunner::runInRepo(const QString &repoDir, const QStringList &args,
                                   QString *stdoutOut, QString *stderrOut, int timeoutMs)
 {
+    if (PlatformPrefs::isSessionShuttingDown()) {
+        if (stderrOut) {
+            *stderrOut = QStringLiteral("session is shutting down");
+        }
+        return false;
+    }
     if (repoDir.trimmed().isEmpty()) {
         if (stderrOut) {
             *stderrOut = QStringLiteral("empty repo dir");

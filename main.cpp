@@ -110,6 +110,11 @@ bool handOffToLatestExecutable()
 int main(int argc, char *argv[])
 {
 #ifdef Q_OS_WIN
+    // 必须在创建任何子进程之前设置（子进程会继承该错误模式）：
+    // 关机/重启时系统正在结束会话，此时拉起的 git.exe 等子进程可能初始化失败
+    // (0xc0000142)，默认会弹出“应用程序无法正常启动”模态框阻塞关机。
+    // SEM_FAILCRITICALERRORS 让这类失败只返回错误码，不再弹框。
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     prepareWindowsAppEnvironment();
 #endif
 

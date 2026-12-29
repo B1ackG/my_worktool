@@ -1,6 +1,9 @@
 #include "platformprefs.h"
 
+#include <QAtomicInt>
+#include <QProcess>
 #include <QSettings>
+#include <QStringList>
 
 namespace PlatformPrefs {
 namespace {
@@ -8,6 +11,8 @@ namespace {
 const QString kOrg = QStringLiteral("LiChenYang");
 const QString kApp = QStringLiteral("LinuxHelper");
 const QString kKey = QStringLiteral("settings/platformMode");
+
+QAtomicInt g_sessionShuttingDown(0);
 
 } // namespace
 
@@ -68,6 +73,24 @@ QString decodeProcessOutput(const QByteArray &raw)
         return QString::fromUtf8(raw);
     }
     return QString::fromLocal8Bit(raw);
+}
+
+void setSessionShuttingDown(bool shuttingDown)
+{
+    g_sessionShuttingDown.storeRelease(shuttingDown ? 1 : 0);
+}
+
+bool isSessionShuttingDown()
+{
+    return g_sessionShuttingDown.loadAcquire() != 0;
+}
+
+bool startGitProcess(QProcess &process, const QStringList &args)
+{
+    if (isSessionShuttingDown())
+        return false;
+    process.start(gitBinary(), args);
+    return true;
 }
 
 } // namespace PlatformPrefs
